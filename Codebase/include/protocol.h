@@ -1,0 +1,126 @@
+#ifndef PROTOCOL_H
+#define PROTOCOL_H
+
+#include "common.h"
+
+// marks the start of every packet
+#define MSG_MAGIC 0x50475054 // "PGPT"
+
+
+// every message type on the wire
+typedef enum {
+    // discovery (UDP)
+    MSG_DISCOVER_REQ,
+    MSG_DISCOVER_RESP,
+
+    // worker registration
+    MSG_WORKER_REGISTER,
+    MSG_WORKER_REG_ACK,
+
+    // client login
+    MSG_CLIENT_LOGIN,
+    MSG_CLIENT_LOGIN_ACK,
+
+    // job submission and running
+    MSG_JOB_SUBMIT,
+    MSG_JOB_SUBMIT_ACK,
+    MSG_JOB_ASSIGN,
+    MSG_LOG_CHUNK,
+    MSG_JOB_COMPLETE,
+
+    // scheduler -> client events
+    MSG_EVENT_PUSH,
+
+    // client queries
+    MSG_NODES_REQ,
+    MSG_NODES_RESP,
+    MSG_STATUS_REQ,
+    MSG_STATUS_RESP,
+    MSG_LOGS_REQ,
+    MSG_LOGS_RESP,
+
+    // later milestones
+    MSG_HEARTBEAT,
+    MSG_CANCEL,
+    MSG_DRAIN,
+    MSG_MIGRATE,
+    MSG_CHECKPOINT,
+    MSG_CACHE_HIT,
+    MSG_CACHE_REPORT,
+    MSG_CRON_LIST,
+    MSG_CRON_CANCEL
+} msg_type_t;
+
+// fixed header sent before every payload
+struct msg_header {
+    uint32_t magic;
+    uint32_t type;
+    uint32_t payload_len;
+};
+
+// worker -> scheduler: capacity on register
+struct worker_register_payload {
+    int32_t cores;
+    int32_t ram_mb;
+    int32_t gpus;
+};
+
+// scheduler -> worker: assigned id
+struct worker_reg_ack_payload {
+    int32_t worker_id;
+};
+
+// client -> scheduler: username
+struct login_payload {
+    char username[32];
+};
+
+// client -> scheduler: submit flags
+struct job_submit_payload {
+    char binary_path[256];
+    int32_t cores;
+    int32_t ram_mb;
+    int32_t gpus;
+    int32_t time_sec;
+    int32_t prio;
+};
+
+// scheduler -> worker: job to run, binary bytes follow
+struct job_assign_payload {
+    int32_t job_id;
+    char binary_name[256];
+    int32_t is_path_cmd;
+    int32_t ram_mb;
+    int32_t time_sec;
+    uint32_t binary_size;
+};
+
+// worker -> scheduler: output bytes follow
+struct log_chunk_payload {
+    int32_t job_id;
+    uint32_t len;
+};
+
+// worker -> scheduler: how the job ended
+struct job_complete_payload {
+    int32_t job_id;
+    int32_t exit_code;
+    int32_t term_signal;
+    int32_t timed_out;
+};
+
+// send/recv exactly len bytes,0 on success,-1 on error
+int send_all(int fd, const void *buf, size_t len);
+int recv_all(int fd, void *buf, size_t len);
+
+// header + payload,caller frees *payload
+int send_packet(int fd, uint32_t type, const void *payload, uint32_t len);
+int recv_packet(int fd, struct msg_header *hdr, void **payload);
+
+// broadcast for scheduler,fills ip and port,-1 if no reply
+int udp_discover_scheduler(int discovery_port, char *ip_out, int *port_out);
+
+// scheduler side: answer discovery pings in background
+int start_udp_responder_thread(int discovery_port, int tcp_port);
+
+#endif
