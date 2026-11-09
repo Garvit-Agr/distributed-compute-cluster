@@ -1,0 +1,82 @@
+#include <pthread.h>
+#include "common.h"
+#include "job.h"
+
+// waiting job ids in order (oldest first)
+unsigned int *queue=NULL;
+int queue_len=0;
+pthread_mutex_t queue_lock=PTHREAD_MUTEX_INITIALIZER;
+
+// grows by one and puts the id in order,caller holds the lock
+void queue_insert(unsigned int job_id){
+    queue=realloc(queue,(queue_len+1)*sizeof(unsigned int));
+    if(queue==NULL){
+        printf("Out of memory\n");
+        exit(1);
+    }
+    int i=queue_len;
+    queue_len++;
+    while(i>0 && queue[i-1]>job_id){
+        queue[i]=queue[i-1];
+        i--;
+    }
+    queue[i]=job_id;
+}
+
+// empties the queue
+void queue_init(){
+    pthread_mutex_lock(&queue_lock);
+    queue_len=0;
+    pthread_mutex_unlock(&queue_lock);
+}
+
+// never blocks,0 if added or QUEUE_FULL
+int queue_push(unsigned int job_id){
+    int result=QUEUE_FULL;
+    pthread_mutex_lock(&queue_lock);
+    if(queue_len<MAX_QUEUE_SIZE){
+        queue_insert(job_id);
+        result=0;
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return result;
+}
+
+// puts a job back,never drops it even when full
+void queue_requeue(unsigned int job_id){
+    pthread_mutex_lock(&queue_lock);
+    queue_insert(job_id);
+    pthread_mutex_unlock(&queue_lock);
+}
+
+// takes a job out,0 if removed,-1 if not queued
+int queue_remove(unsigned int job_id){
+    int result=-1;
+    pthread_mutex_lock(&queue_lock);
+    for(int i=0;i<queue_len;i++){
+        if(queue[i]==job_id){
+            for(int j=i;j<queue_len-1;j++){
+                queue[j]=queue[j+1];
+            }
+            queue_len--;
+            result=0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return result;
+}
+
+// copies up to max job ids into out,returns the count
+int queue_snapshot(unsigned int *out,int max){
+    pthread_mutex_lock(&queue_lock);
+    int count=queue_len;
+    if(count>max){
+        count=max;
+    }
+    for(int i=0;i<count;i++){
+        out[i]=queue[i];
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return count;
+}
