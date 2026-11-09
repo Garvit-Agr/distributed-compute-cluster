@@ -109,6 +109,43 @@ struct job_complete_payload {
     int32_t timed_out;
 };
 
+// scheduler -> client: status is 0 or QUEUE_FULL
+struct submit_ack_payload {
+    int32_t status;
+    int32_t job_id;
+};
+
+// client -> scheduler: job to look up
+struct status_req_payload {
+    int32_t job_id;
+};
+
+// scheduler -> client: job state and worker
+struct status_resp_payload {
+    int32_t found;
+    int32_t job_id;
+    int32_t state;
+    int32_t assigned_worker_id;
+    int32_t exit_code;
+    char owner[32];
+};
+
+// client -> scheduler: follow is 1 for logs -f
+struct logs_req_payload {
+    int32_t job_id;
+    int32_t follow;
+};
+
+// scheduler -> client: raw log bytes follow
+struct logs_resp_payload {
+    int32_t is_eof;
+};
+
+// scheduler -> worker/client: TCP port to connect to
+struct discover_resp_payload {
+    int32_t tcp_port;
+};
+
 // send/recv exactly len bytes,0 on success,-1 on error
 int send_all(int fd, const void *buf, size_t len);
 int recv_all(int fd, void *buf, size_t len);
@@ -122,5 +159,11 @@ int udp_discover_scheduler(int discovery_port, char *ip_out, int *port_out);
 
 // scheduler side: answer discovery pings in background
 int start_udp_responder_thread(int discovery_port, int tcp_port);
+
+// reads a file into a malloc'd buffer, 0 on success, -1 on error
+int read_binary_file(const char *path, char **buf_out, uint32_t *size_out);
+
+// 1 if name is a bare command found in PATH, like ls
+int is_path_command(const char *name);
 
 #endif

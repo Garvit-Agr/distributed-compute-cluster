@@ -26,6 +26,9 @@
 // output kept per job (64 KB)
 #define LOG_BUFFER_SIZE 65536
 
+// queue_push() and submit ack status when the queue is full
+#define QUEUE_FULL -2
+
 // timestamped [HH:MM:SS] [TAG] logger
 void log_line(const char *tag, const char *fmt, ...);
 
