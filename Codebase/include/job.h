@@ -66,7 +66,10 @@ typedef struct job_t {
 } job_t;
 
 void queue_init(void);
-int queue_push(struct job_t *job); // 0 if added, -1 when full (QUEUE_FULL)
+int queue_push(unsigned int job_id); // 0 if added, QUEUE_FULL (-2) when full
+int queue_remove(unsigned int job_id); // 0 if removed, -1 if not queued
+int queue_snapshot(unsigned int *out,int max); // copies queued job ids oldest first, returns the count
+void queue_requeue(unsigned int job_id); // puts a job back, never drops it even when full
 void run_scheduling_pass(void);
 
 #endif
