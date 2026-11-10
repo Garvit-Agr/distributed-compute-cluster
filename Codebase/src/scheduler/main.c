@@ -1,3 +1,7 @@
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include "common.h"
 #include "job.h"
 
@@ -47,10 +51,67 @@ int parse_args(int argc,char *argv[]){
     return 0;
 }
 
+// opens the TCP socket that workers and clients connect to,-1 on error
+int open_listen_socket(int port){
+    int fd=socket(AF_INET,SOCK_STREAM,0);
+    if(fd==-1){
+        return -1;
+    }
+
+    // lets us restart the scheduler right away on the same port
+    int yes=1;
+    setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr,0,sizeof(addr));
+    addr.sin_family=AF_INET;
+    addr.sin_addr.s_addr=htonl(INADDR_ANY);
+    addr.sin_port=htons(port);
+
+    if(bind(fd,(struct sockaddr *)&addr,sizeof(addr))==-1){
+        close(fd);
+        return -1;
+    }
+    if(listen(fd,64)==-1){
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// one thread per worker or client,the messages get handled here in later commits
+void *handle_connection(void *arg){
+    int fd=*(int *)arg;
+    free(arg);
+    close(fd);
+    return NULL;
+}
+
 int main(int argc,char *argv[]){
     if(parse_args(argc,argv)==-1){
         printf("Usage: ./scheduler <port> <FIFO|PRIORITY> [-discovery-port <port>]\n");
         return 1;
+    }
+
+    // a client leaving mid-send should not kill the scheduler
+    signal(SIGPIPE,SIG_IGN);
+
+    int listen_fd=open_listen_socket(tcp_port);
+    if(listen_fd==-1){
+        printf("Could not listen on port %d\n",tcp_port);
+        return 1;
+    }
+
+    while(1){
+        int fd=accept(listen_fd,NULL,NULL);
+        if(fd==-1){
+            continue;
+        }
+        int *fd_copy=malloc(sizeof(int));
+        *fd_copy=fd;
+        pthread_t thread;
+        pthread_create(&thread,NULL,handle_connection,fd_copy);
+        pthread_detach(thread);
     }
     return 0;
 }
