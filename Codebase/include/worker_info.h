@@ -1,6 +1,7 @@
 #ifndef WORKER_INFO_H
 #define WORKER_INFO_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -40,5 +41,26 @@ struct worker_node {
     char cached_shas[MAX_CACHED_BINARIES][SHA_HEX_LEN];
     int cached_count;
 };
+
+// sets up the empty worker table
+void worker_table_init(void);
+
+// returns the new worker ID starting at 1001, -1 on error
+int worker_register(int socket_fd,int cores,int ram_mb,int gpus);
+
+// marks a worker as gone
+void worker_mark_disconnected(int worker_id);
+
+// copies a qualifying ALIVE worker into out, 0 if found, -1 if none
+int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out);
+
+// 0 on success, -1 if not enough free or worker not found
+int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus);
+
+// gives a job's resources back to the worker
+void worker_release_resources(int worker_id,int cores,int ram_mb,int gpus);
+
+// writes the nodes table text into buf, returns the bytes written
+int worker_format_nodes_table(char *buf,size_t len);
 
 #endif
