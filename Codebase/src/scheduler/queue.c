@@ -80,3 +80,48 @@ int queue_snapshot(unsigned int *out,int max){
     pthread_mutex_unlock(&queue_lock);
     return count;
 }
+
+// every job ever submitted,job id N is at job_table[N-1]
+job_t **job_table=NULL;
+unsigned int job_count=0;
+pthread_mutex_t job_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// stores a copy,gives it the next job id and returns the copy
+job_t *job_table_register(const job_t *job){
+    pthread_mutex_lock(&job_table_lock);
+    job_t *copy=malloc(sizeof(job_t));
+    job_table=realloc(job_table,(job_count+1)*sizeof(job_t *));
+    if(copy==NULL || job_table==NULL){
+        printf("Out of memory\n");
+        exit(1);
+    }
+    *copy=*job;
+    job_count++;
+    copy->job_id=job_count;
+    job_table[job_count-1]=copy;
+    pthread_mutex_unlock(&job_table_lock);
+    return copy;
+}
+
+// finds a job by id,NULL if there is no such job
+job_t *job_table_lookup(unsigned int job_id){
+    job_t *job=NULL;
+    pthread_mutex_lock(&job_table_lock);
+    if(job_id >= 1 && job_id <= job_count){
+        job=job_table[job_id-1];
+    }
+    pthread_mutex_unlock(&job_table_lock);
+    return job;
+}
+
+// changes a job's state,0 on success,-1 if there is no such job
+int job_table_update_state(unsigned int job_id,job_state_t state){
+    int result=-1;
+    pthread_mutex_lock(&job_table_lock);
+    if(job_id >= 1 && job_id <= job_count){
+        job_table[job_id-1]->state=state;
+        result=0;
+    }
+    pthread_mutex_unlock(&job_table_lock);
+    return result;
+}
