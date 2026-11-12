@@ -9,4 +9,10 @@ void start_event_listener_thread(int server_fd);
 
 void handle_user_command(const char *cmd_line, int server_fd);
 
+// defined in protocol.h
+struct job_submit_payload;
+
+// fills out from "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n]", 0 ok, -1 bad input
+int parse_submit_command(const char *cmd_line, struct job_submit_payload *out);
+
 #endif
