@@ -1,6 +1,7 @@
 #ifndef JOB_H
 #define JOB_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -40,9 +41,12 @@ typedef struct job_t {
     uint8_t effective_prio; // after aging, never below 1
     enum job_state_t state;
     uint32_t assigned_worker_id; // 0 while not on a worker
+    int32_t exit_code; // exit code from the worker, 0 until the job ends
     uint32_t retry_count; // attempts used, preemption and migrate don't count
     time_t submit_time;
     time_t queue_enter_time; // aging counts from here
+    char *log_buf; // job output kept by the scheduler, up to LOG_BUFFER_SIZE bytes
+    size_t log_len; // bytes used in log_buf
 
     // live numbers from heartbeats (M2), peak stays after it ends
     uint64_t cur_ram_mb;
@@ -70,6 +74,12 @@ int queue_push(unsigned int job_id); // 0 if added, QUEUE_FULL (-2) when full
 int queue_remove(unsigned int job_id); // 0 if removed, -1 if not queued
 int queue_snapshot(unsigned int *out,int max); // copies queued job ids oldest first, returns the count
 void queue_requeue(unsigned int job_id); // puts a job back, never drops it even when full
-void run_scheduling_pass(void);
+void run_scheduling_pass(sched_algo_t algo);
+
+// global job table, keeps every job so status and logs work after it leaves the queue
+job_t *job_table_register(const job_t *job); // copies the job, gives it the next id, returns the copy
+job_t *job_table_lookup(unsigned int job_id); // NULL if there is no such job
+int job_table_update_state(unsigned int job_id, job_state_t state); // 0 ok, -1 no such job
+int job_append_log_chunk(unsigned int job_id, const char *data, uint32_t len); // 0 ok, -1 no such job
 
 #endif
