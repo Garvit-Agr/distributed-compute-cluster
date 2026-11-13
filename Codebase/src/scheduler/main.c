@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include "common.h"
+#include "protocol.h"
 #include "job.h"
 
 // filled in from the command line
@@ -108,6 +109,14 @@ int main(int argc,char *argv[]){
         algo_name="PRIORITY";
     }
     log_line("SCHEDULER","Started on port %d. Algorithm: %s",tcp_port,algo_name);
+
+    // answers workers and clients looking for us on UDP
+    if(start_udp_responder_thread(discovery_port,tcp_port)==-1){
+        log_line("SCHEDULER","Could not start discovery on UDP port %d",discovery_port);
+    }
+    else{
+        log_line("SCHEDULER","Discovery responder listening on UDP port %d.",discovery_port);
+    }
     log_line("SCHEDULER","Listening for incoming connections...");
 
     while(1){
