@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,8 @@ int main(int argc, char **argv) {
     char *ip=NULL, *user=NULL;
     int port=0, dport=DEFAULT_DISCOVERY_PORT;
     int i=1;
+
+    signal(SIGPIPE, SIG_IGN); // a send to a closed socket should fail with an error, not kill the client
 
     // <ip> <port> comes first if given, it is only the fallback
     if (argc>=3 && argv[1][0]!='-') {
@@ -85,6 +88,7 @@ int main(int argc, char **argv) {
     strncpy(lp.username, name, sizeof(lp.username)-1); // memset left a 0 at the end already
     if (send_packet(fd, MSG_CLIENT_LOGIN, &lp, sizeof(lp))<0) die("client: login send failed");
     printf("Logged in as %s.\n", name);
+    start_event_listener_thread(fd);
 
     // one command per line till stdin ends (ctrl+d)
     char line[512];
