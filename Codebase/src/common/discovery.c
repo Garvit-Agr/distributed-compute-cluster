@@ -3,9 +3,14 @@
 #include <pthread.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include "protocol.h"
+
+#define DISCOVER_TRIES 3 // pings before we give up
+#define DISCOVER_WAIT_SEC 2 // how long each ping waits for an answer
 
 // what the responder thread needs, lives on the heap so it outlives the starter
 typedef struct {
@@ -46,11 +51,60 @@ static void *responder_main(void *arg) {
     return NULL;
 }
 
-// stub for 2.4, -1 makes callers fall back to the ip and port from the command line
+// broadcasts a ping up to 3 times, 0 with ip and port filled in, -1 if nobody answered
+// ip_out needs room for 16 chars (INET_ADDRSTRLEN), -1 makes callers use the ip and port from the command line
 int udp_discover_scheduler(int discovery_port, char *ip_out, int *port_out) {
-    (void)discovery_port;
-    (void)ip_out;
-    (void)port_out;
+    int fd=socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd<0) return -1;
+
+    // the os refuses sends to the broadcast address unless SO_BROADCAST is switched on
+    int on=1;
+    if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on))<0) {
+        close(fd);
+        return -1;
+    }
+
+    struct sockaddr_in dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin_family=AF_INET;
+    dest.sin_addr.s_addr=htonl(INADDR_BROADCAST); // 255.255.255.255, everyone on the local network
+    dest.sin_port=htons(discovery_port);
+
+    // the ping is just a header, no payload
+    struct msg_header req;
+    req.magic=htonl(MSG_MAGIC);
+    req.type=htonl(MSG_DISCOVER_REQ);
+    req.payload_len=htonl(0);
+
+    for (int i=0; i<DISCOVER_TRIES; i++) {
+        if (sendto(fd, &req, sizeof(req), 0, (struct sockaddr *)&dest, sizeof(dest))<0) continue;
+
+        // select sleeps till fd has data or the timeout runs out, returns 0 on timeout
+        fd_set rd;
+        FD_ZERO(&rd);
+        FD_SET(fd, &rd);
+        struct timeval tv={DISCOVER_WAIT_SEC, 0}; // seconds, microseconds
+        if (select(fd+1, &rd, NULL, NULL, &tv)<=0) continue; // nobody answered in time
+
+        char buf[64];
+        struct sockaddr_in from;
+        socklen_t flen=sizeof(from);
+        ssize_t n=recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+        if (n<(ssize_t)(sizeof(struct msg_header)+sizeof(struct discover_resp_payload))) continue;
+
+        struct msg_header hdr;
+        struct discover_resp_payload pl;
+        memcpy(&hdr, buf, sizeof(hdr));
+        memcpy(&pl, buf+sizeof(hdr), sizeof(pl));
+        if (ntohl(hdr.magic)!=MSG_MAGIC || ntohl(hdr.type)!=MSG_DISCOVER_RESP) continue; // not our reply
+
+        // inet_ntop turns the binary address into text like "192.168.1.20"
+        inet_ntop(AF_INET, &from.sin_addr, ip_out, INET_ADDRSTRLEN);
+        *port_out=ntohl(pl.tcp_port);
+        close(fd);
+        return 0;
+    }
+    close(fd);
     return -1;
 }
 
