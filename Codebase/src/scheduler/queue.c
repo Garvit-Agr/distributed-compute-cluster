@@ -96,6 +96,8 @@ job_t *job_table_register(const job_t *job){
         exit(1);
     }
     *copy=*job;
+    copy->log_buf=NULL;
+    copy->log_len=0;
     job_count++;
     copy->job_id=job_count;
     job_table[job_count-1]=copy;
@@ -120,6 +122,46 @@ int job_table_update_state(unsigned int job_id,job_state_t state){
     pthread_mutex_lock(&job_table_lock);
     if(job_id >= 1 && job_id <= job_count){
         job_table[job_id-1]->state=state;
+        result=0;
+    }
+    pthread_mutex_unlock(&job_table_lock);
+    return result;
+}
+
+// adds output to a job's buffer,keeps only the newest LOG_BUFFER_SIZE bytes,caller holds the lock
+void log_append(job_t *job,const char *data,uint32_t len){
+    if(job->log_buf==NULL){
+        job->log_buf=malloc(LOG_BUFFER_SIZE);
+        if(job->log_buf==NULL){
+            printf("Out of memory\n");
+            exit(1);
+        }
+        job->log_len=0;
+    }
+
+    // chunk bigger than the whole buffer,keep only its end
+    if(len>LOG_BUFFER_SIZE){
+        data=data+(len-LOG_BUFFER_SIZE);
+        len=LOG_BUFFER_SIZE;
+    }
+
+    // not enough room,drop the oldest bytes
+    if(job->log_len+len>LOG_BUFFER_SIZE){
+        size_t drop=job->log_len+len-LOG_BUFFER_SIZE;
+        memmove(job->log_buf,job->log_buf+drop,job->log_len-drop);
+        job->log_len=job->log_len-drop;
+    }
+
+    memcpy(job->log_buf+job->log_len,data,len);
+    job->log_len=job->log_len+len;
+}
+
+// output chunk from a worker,0 on success,-1 if there is no such job
+int job_append_log_chunk(unsigned int job_id,const char *data,uint32_t len){
+    int result=-1;
+    pthread_mutex_lock(&job_table_lock);
+    if(job_id >= 1 && job_id <= job_count){
+        log_append(job_table[job_id-1],data,len);
         result=0;
     }
     pthread_mutex_unlock(&job_table_lock);
