@@ -140,6 +140,63 @@ void remove_client(int fd){
     pthread_mutex_unlock(&clients_lock);
 }
 
+// copies the username logged in on this socket,empty if none
+void find_username(int fd,char *out){
+    out[0]='\0';
+    pthread_mutex_lock(&clients_lock);
+    for(int i=0;i<client_count;i++){
+        if(clients[i].fd==fd){
+            strcpy(out,clients[i].username);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_lock);
+}
+
+// saves a new job,queues it and tells the client its id
+void handle_job_submit(int fd,void *payload,uint32_t len){
+    if(len<sizeof(struct job_submit_payload)){
+        return;
+    }
+    struct job_submit_payload *req=payload;
+
+    // fill a new job from the request
+    job_t job;
+    memset(&job,0,sizeof(job));
+    find_username(fd,job.owner);
+    strncpy(job.binary_path,req->binary_path,255);
+    job.req_cores=req->cores;
+    job.req_ram_mb=req->ram_mb;
+    job.req_gpus=req->gpus;
+    job.time_limit_sec=req->time_sec;
+    job.base_prio=req->prio;
+    job.state=JOB_QUEUED;
+    job.queue_enter_time=time(NULL);
+
+    // save it to get an id,then put it in the queue
+    job_t *new_job=job_table_register(&job);
+    int id=new_job->job_id;
+    struct submit_ack_payload ack;
+    if(queue_push(id)==0){
+        ack.status=0;
+        ack.job_id=id;
+        log_line("SCHEDULER","Job %d SUBMITTED by %s",id,job.owner);
+    }
+    else{
+        ack.status=QUEUE_FULL;
+        ack.job_id=0;
+        job_table_update_state(id,JOB_FAILED);
+    }
+    send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
+}
+
+// sends the worker table text for the nodes command
+void handle_nodes(int fd){
+    char table[8192];
+    worker_format_nodes_table(table,sizeof(table));
+    send_packet(fd,MSG_NODES_RESP,table,strlen(table)+1);
+}
+
 // sends an [Event] line to every client logged in as this user
 void push_event(const char *username,const char *text){
     pthread_mutex_lock(&clients_lock);
@@ -203,6 +260,12 @@ void *handle_connection(void *arg){
         }
         else if(hdr.type==MSG_CLIENT_LOGIN){
             handle_client_login(fd,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_JOB_SUBMIT){
+            handle_job_submit(fd,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_NODES_REQ){
+            handle_nodes(fd);
         }
         else if(hdr.type==MSG_LOG_CHUNK){
             handle_log_chunk(payload,hdr.payload_len);
