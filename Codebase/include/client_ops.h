@@ -4,6 +4,9 @@
 // 1 if it's 1 to 31 chars of letters, digits, _ - or . else 0
 int validate_username(const char *username);
 
+// prints msg on stderr and exits
+void die(char *msg);
+
 // prints [Event] lines as they come, even while the user sits at client>
 void start_event_listener_thread(int server_fd);
 
