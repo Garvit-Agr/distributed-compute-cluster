@@ -5,6 +5,7 @@
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
+#include "worker_info.h"
 
 // filled in from the command line
 int tcp_port=0;
@@ -80,10 +81,83 @@ int open_listen_socket(int port){
     return fd;
 }
 
-// one thread per worker or client,the messages get handled here in later commits
+// adds a worker to the table and sends back its id,returns the id or 0 if it failed
+int handle_worker_register(int fd,void *payload,uint32_t len){
+    if(len<sizeof(struct worker_register_payload)){
+        return 0;
+    }
+    struct worker_register_payload *reg=payload;
+    int worker_id=worker_register(fd,reg->cores,reg->ram_mb,reg->gpus);
+    if(worker_id==-1){
+        return 0;
+    }
+
+    struct worker_reg_ack_payload ack;
+    ack.worker_id=worker_id;
+    send_packet(fd,MSG_WORKER_REG_ACK,&ack,sizeof(ack));
+    log_line("SCHEDULER","Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d",worker_id,reg->cores,reg->ram_mb,reg->gpus);
+    return worker_id;
+}
+
+// saves output a worker sent for one of its jobs
+void handle_log_chunk(void *payload,uint32_t len){
+    if(len<sizeof(struct log_chunk_payload)){
+        return;
+    }
+    struct log_chunk_payload *chunk=payload;
+    if(chunk->len>len-sizeof(struct log_chunk_payload)){
+        return;
+    }
+    char *data=(char *)payload+sizeof(struct log_chunk_payload);
+    job_append_log_chunk(chunk->job_id,data,chunk->len);
+}
+
+// a job ended on a worker,saves how it ended and frees the worker's resources
+void handle_job_complete(void *payload,uint32_t len){
+    if(len<sizeof(struct job_complete_payload)){
+        return;
+    }
+    struct job_complete_payload *done=payload;
+    job_t *job=job_table_lookup(done->job_id);
+    if(job==NULL){
+        return;
+    }
+
+    job->exit_code=done->exit_code;
+    if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
+        job_table_update_state(done->job_id,JOB_COMPLETED);
+    }
+    else{
+        job_table_update_state(done->job_id,JOB_FAILED);
+    }
+    worker_release_resources(job->assigned_worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+}
+
+// one thread per worker or client,reads messages until the other side closes
 void *handle_connection(void *arg){
     int fd=*(int *)arg;
     free(arg);
+
+    int worker_id=0;
+    struct msg_header hdr;
+    void *payload;
+    while(recv_packet(fd,&hdr,&payload)==0){
+        if(hdr.type==MSG_WORKER_REGISTER){
+            worker_id=handle_worker_register(fd,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_LOG_CHUNK){
+            handle_log_chunk(payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_JOB_COMPLETE){
+            handle_job_complete(payload,hdr.payload_len);
+        }
+        free(payload);
+    }
+
+    // a worker that left can't get jobs anymore
+    if(worker_id!=0){
+        worker_mark_disconnected(worker_id);
+    }
     close(fd);
     return NULL;
 }
@@ -96,6 +170,7 @@ int main(int argc,char *argv[]){
 
     // a client leaving mid-send should not kill the scheduler
     signal(SIGPIPE,SIG_IGN);
+    worker_table_init();
 
     int listen_fd=open_listen_socket(tcp_port);
     if(listen_fd==-1){
