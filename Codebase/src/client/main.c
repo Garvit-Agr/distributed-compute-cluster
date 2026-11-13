@@ -86,6 +86,15 @@ int main(int argc, char **argv) {
     if (send_packet(fd, MSG_CLIENT_LOGIN, &lp, sizeof(lp))<0) die("client: login send failed");
     printf("Logged in as %s.\n", name);
 
+    // one command per line till stdin ends (ctrl+d)
+    char line[512];
+    while (1) {
+        printf("client> ");
+        fflush(stdout);
+        if (!fgets(line, sizeof(line), stdin)) break;
+        line[strcspn(line, "\n")]=0;
+        if (line[0]) handle_user_command(line, fd);
+    }
     close(fd);
     return 0;
 }
