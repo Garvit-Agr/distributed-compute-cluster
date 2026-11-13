@@ -12,6 +12,16 @@ int tcp_port=0;
 int discovery_port=DEFAULT_DISCOVERY_PORT;
 sched_algo_t scheduler_algo=ALGO_FIFO;
 
+// logged in clients,so [Event] lines reach the right user
+#define MAX_CLIENTS 64
+struct client_session {
+    int fd;
+    char username[32];
+};
+struct client_session clients[MAX_CLIENTS];
+int client_count=0;
+pthread_mutex_t clients_lock=PTHREAD_MUTEX_INITIALIZER;
+
 // true if the port is a number from 1 to 65535
 int valid_port(int port){
     if(port>=1 && port<=65535){
@@ -99,6 +109,48 @@ int handle_worker_register(int fd,void *payload,uint32_t len){
     return worker_id;
 }
 
+// remembers which user is on this socket and sends the ack
+void handle_client_login(int fd,void *payload,uint32_t len){
+    if(len<sizeof(struct login_payload)){
+        return;
+    }
+    struct login_payload *login=payload;
+    login->username[31]='\0';
+
+    pthread_mutex_lock(&clients_lock);
+    if(client_count<MAX_CLIENTS){
+        clients[client_count].fd=fd;
+        strcpy(clients[client_count].username,login->username);
+        client_count++;
+    }
+    pthread_mutex_unlock(&clients_lock);
+    send_packet(fd,MSG_CLIENT_LOGIN_ACK,NULL,0);
+}
+
+// forgets the client on this socket,the last one moves into its place
+void remove_client(int fd){
+    pthread_mutex_lock(&clients_lock);
+    for(int i=0;i<client_count;i++){
+        if(clients[i].fd==fd){
+            clients[i]=clients[client_count-1];
+            client_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_lock);
+}
+
+// sends an [Event] line to every client logged in as this user
+void push_event(const char *username,const char *text){
+    pthread_mutex_lock(&clients_lock);
+    for(int i=0;i<client_count;i++){
+        if(strcmp(clients[i].username,username)==0){
+            send_packet(clients[i].fd,MSG_EVENT_PUSH,text,strlen(text)+1);
+        }
+    }
+    pthread_mutex_unlock(&clients_lock);
+}
+
 // saves output a worker sent for one of its jobs
 void handle_log_chunk(void *payload,uint32_t len){
     if(len<sizeof(struct log_chunk_payload)){
@@ -123,14 +175,18 @@ void handle_job_complete(void *payload,uint32_t len){
         return;
     }
 
+    char text[128];
     job->exit_code=done->exit_code;
     if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
         job_table_update_state(done->job_id,JOB_COMPLETED);
+        snprintf(text,sizeof(text),"[Event] Job %d COMPLETED (exit code %d)\n",done->job_id,done->exit_code);
     }
     else{
         job_table_update_state(done->job_id,JOB_FAILED);
+        snprintf(text,sizeof(text),"[Event] Job %d FAILED (exit code %d)\n",done->job_id,done->exit_code);
     }
     worker_release_resources(job->assigned_worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+    push_event(job->owner,text);
 }
 
 // one thread per worker or client,reads messages until the other side closes
@@ -145,6 +201,9 @@ void *handle_connection(void *arg){
         if(hdr.type==MSG_WORKER_REGISTER){
             worker_id=handle_worker_register(fd,payload,hdr.payload_len);
         }
+        else if(hdr.type==MSG_CLIENT_LOGIN){
+            handle_client_login(fd,payload,hdr.payload_len);
+        }
         else if(hdr.type==MSG_LOG_CHUNK){
             handle_log_chunk(payload,hdr.payload_len);
         }
@@ -158,6 +217,7 @@ void *handle_connection(void *arg){
     if(worker_id!=0){
         worker_mark_disconnected(worker_id);
     }
+    remove_client(fd);
     close(fd);
     return NULL;
 }
