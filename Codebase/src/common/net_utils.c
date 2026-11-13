@@ -16,8 +16,9 @@ int send_all(int fd, const void *buf, size_t len) {
     size_t left=len;
 
     while (left>0) {
+        // send returns how many bytes it took (can be less than left), -1 on error, last arg 0 = no flags
         ssize_t n=send(fd, p, left, 0);
-        if (n<0 && errno==EINTR) continue;
+        if (n<0 && errno==EINTR) continue; // a signal cut it short, just try again
         if (n<=0) return -1;
         p+=n;
         left-=n;
@@ -31,6 +32,7 @@ int recv_all(int fd, void *buf, size_t len) {
     size_t left=len;
 
     while (left>0) {
+        // recv returns bytes read, 0 if the peer closed, -1 on error
         ssize_t n=recv(fd, p, left, 0);
         if (n<0 && errno==EINTR) continue;
         if (n<=0) return -1;
@@ -43,6 +45,7 @@ int recv_all(int fd, void *buf, size_t len) {
 // only the 3 header fields go through htonl, the payload is sent as it is
 int send_packet(int fd, uint32_t type, const void *payload, uint32_t len) {
     struct msg_header hdr;
+    // htonl puts a 32 bit int in network (big endian) byte order so mac and linux read it the same
     hdr.magic=htonl(MSG_MAGIC);
     hdr.type=htonl(type);
     hdr.payload_len=htonl(len);
@@ -59,7 +62,7 @@ int send_packet(int fd, uint32_t type, const void *payload, uint32_t len) {
 int recv_packet(int fd, struct msg_header *hdr, void **payload) {
     *payload=NULL;
     if (recv_all(fd, hdr, sizeof(*hdr))<0) return -1;
-    hdr->magic=ntohl(hdr->magic);
+    hdr->magic=ntohl(hdr->magic); // ntohl undoes htonl, network order back to ours
     hdr->type=ntohl(hdr->type);
     hdr->payload_len=ntohl(hdr->payload_len);
     if (hdr->magic!=MSG_MAGIC) return -1;
@@ -82,7 +85,7 @@ int read_binary_file(const char *path, char **buf_out, uint32_t *size_out) {
     if (stat(path, &st)<0 || !S_ISREG(st.st_mode)) return -1; // a directory can't be sent
     if (st.st_size>UINT32_MAX) return -1; // size_out is only 32 bit
 
-    FILE *fp=fopen(path, "rb");
+    FILE *fp=fopen(path, "rb"); // "rb" = read as raw bytes, no text translation
     if (!fp) return -1;
 
     char *buf=malloc(st.st_size+1); // +1 so malloc never gets 0
@@ -90,6 +93,7 @@ int read_binary_file(const char *path, char **buf_out, uint32_t *size_out) {
         fclose(fp);
         return -1;
     }
+    // fread(buf, 1, n, fp) reads n items of 1 byte and returns how many it got, anything short is an error
     if (fread(buf, 1, st.st_size, fp)!=(size_t)st.st_size) {
         free(buf);
         fclose(fp);
@@ -104,5 +108,5 @@ int read_binary_file(const char *path, char **buf_out, uint32_t *size_out) {
 
 // ls and python3 have no slash, ./a.out and /bin/ls do
 int is_path_command(const char *name) {
-    return strchr(name, '/')==NULL;
+    return strchr(name, '/')==NULL; // strchr gives NULL when there is no slash in the string
 }
