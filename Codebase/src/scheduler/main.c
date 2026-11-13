@@ -102,6 +102,14 @@ int main(int argc,char *argv[]){
         return 1;
     }
 
+    // which algorithm we run,for the start log
+    char *algo_name="FIFO";
+    if(scheduler_algo==ALGO_PRIORITY){
+        algo_name="PRIORITY";
+    }
+    log_line("SCHEDULER","Started on port %d. Algorithm: %s",tcp_port,algo_name);
+    log_line("SCHEDULER","Listening for incoming connections...");
+
     while(1){
         int fd=accept(listen_fd,NULL,NULL);
         if(fd==-1){
