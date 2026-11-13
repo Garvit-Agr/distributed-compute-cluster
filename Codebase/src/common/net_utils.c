@@ -1,9 +1,13 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
 #include "protocol.h"
+
+// one packet at a time, so log chunks and reports from different threads never mix on a socket
+static pthread_mutex_t send_lock=PTHREAD_MUTEX_INITIALIZER;
 
 // keeps sending till every byte is out, a signal interrupt just retries
 int send_all(int fd, const void *buf, size_t len) {
@@ -42,9 +46,12 @@ int send_packet(int fd, uint32_t type, const void *payload, uint32_t len) {
     hdr.type=htonl(type);
     hdr.payload_len=htonl(len);
 
-    if (send_all(fd, &hdr, sizeof(hdr))<0) return -1;
-    if (len>0 && send_all(fd, payload, len)<0) return -1;
-    return 0;
+    int ret=0;
+    pthread_mutex_lock(&send_lock);
+    if (send_all(fd, &hdr, sizeof(hdr))<0) ret=-1;
+    else if (len>0 && send_all(fd, payload, len)<0) ret=-1;
+    pthread_mutex_unlock(&send_lock); // unlocked on the failure path too
+    return ret;
 }
 
 // caller frees *payload, it has one extra 0 byte so text payloads are safe strings
