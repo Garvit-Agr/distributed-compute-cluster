@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include "protocol.h"
 
@@ -75,16 +76,33 @@ int recv_packet(int fd, struct msg_header *hdr, void **payload) {
     return 0;
 }
 
-// stub for now
+// whole file into a malloc'd buffer, caller frees it
 int read_binary_file(const char *path, char **buf_out, uint32_t *size_out) {
-    (void)path;
-    (void)buf_out;
-    (void)size_out;
-    return -1;
+    struct stat st; // stat gives the size without seeking around
+    if (stat(path, &st)<0 || !S_ISREG(st.st_mode)) return -1; // a directory can't be sent
+    if (st.st_size>UINT32_MAX) return -1; // size_out is only 32 bit
+
+    FILE *fp=fopen(path, "rb");
+    if (!fp) return -1;
+
+    char *buf=malloc(st.st_size+1); // +1 so malloc never gets 0
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(buf, 1, st.st_size, fp)!=(size_t)st.st_size) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    *buf_out=buf;
+    *size_out=st.st_size;
+    return 0;
 }
 
-// stub for now
+// ls and python3 have no slash, ./a.out and /bin/ls do
 int is_path_command(const char *name) {
-    (void)name;
-    return 0;
+    return strchr(name, '/')==NULL;
 }
