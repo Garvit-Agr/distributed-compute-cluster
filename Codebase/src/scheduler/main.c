@@ -26,10 +26,26 @@ struct logs_reply {
 struct client_session {
     int fd;
     char username[32];
+    int follow_job; // job this client runs logs -f on,0 if none
 };
 struct client_session clients[MAX_CLIENTS];
 int client_count=0;
 pthread_mutex_t clients_lock=PTHREAD_MUTEX_INITIALIZER;
+
+// sends output to clients following this job,caller holds clients_lock
+void send_to_followers(int job_id,const char *data,int len,int is_eof){
+    struct logs_reply reply;
+    reply.head.is_eof=is_eof;
+    memcpy(reply.data,data,len);
+    for(int i=0;i<client_count;i++){
+        if(clients[i].follow_job==job_id){
+            send_packet(clients[i].fd,MSG_LOGS_RESP,&reply,sizeof(reply.head)+len);
+            if(is_eof==1){
+                clients[i].follow_job=0;
+            }
+        }
+    }
+}
 
 // true if the port is a number from 1 to 65535
 int valid_port(int port){
@@ -130,6 +146,7 @@ void handle_client_login(int fd,void *payload,uint32_t len){
     if(client_count<MAX_CLIENTS){
         clients[client_count].fd=fd;
         strcpy(clients[client_count].username,login->username);
+        clients[client_count].follow_job=0;
         client_count++;
     }
     pthread_mutex_unlock(&clients_lock);
@@ -227,7 +244,7 @@ void handle_status(int fd,void *payload,uint32_t len){
     send_packet(fd,MSG_STATUS_RESP,&resp,sizeof(resp));
 }
 
-// sends the job's saved output
+// sends the job's saved output,with -f the client keeps getting output until the job ends
 void handle_logs(int fd,void *payload,uint32_t len){
     if(len<sizeof(struct logs_req_payload)){
         return;
@@ -236,8 +253,20 @@ void handle_logs(int fd,void *payload,uint32_t len){
 
     struct logs_reply reply;
     reply.head.is_eof=1;
+    pthread_mutex_lock(&clients_lock);
+    job_t *job=job_table_lookup(req->job_id);
+    // -f on a job that hasn't ended,this client keeps getting its output
+    if(req->follow==1 && job!=NULL && (job->state==JOB_QUEUED || job->state==JOB_RUNNING)){
+        reply.head.is_eof=0;
+        for(int i=0;i<client_count;i++){
+            if(clients[i].fd==fd){
+                clients[i].follow_job=req->job_id;
+            }
+        }
+    }
     int log_len=job_copy_log(req->job_id,reply.data);
     send_packet(fd,MSG_LOGS_RESP,&reply,sizeof(reply.head)+log_len);
+    pthread_mutex_unlock(&clients_lock);
 }
 
 // sends an [Event] line to every client logged in as this user
@@ -261,7 +290,14 @@ void handle_log_chunk(void *payload,uint32_t len){
         return;
     }
     char *data=(char *)payload+sizeof(struct log_chunk_payload);
+
+    // save it and send it live under one lock,so logs -f never misses or repeats a chunk
+    pthread_mutex_lock(&clients_lock);
     job_append_log_chunk(chunk->job_id,data,chunk->len);
+    if(chunk->len<=LOG_BUFFER_SIZE){
+        send_to_followers(chunk->job_id,data,chunk->len,0);
+    }
+    pthread_mutex_unlock(&clients_lock);
 }
 
 // a job ended on a worker,saves how it ended and frees the worker's resources
@@ -287,6 +323,11 @@ void handle_job_complete(void *payload,uint32_t len){
     }
     worker_release_resources(job->assigned_worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
     push_event(job->owner,text);
+
+    // tell logs -f clients the output is over
+    pthread_mutex_lock(&clients_lock);
+    send_to_followers(done->job_id,"",0,1);
+    pthread_mutex_unlock(&clients_lock);
 }
 
 // one thread per worker or client,reads messages until the other side closes
