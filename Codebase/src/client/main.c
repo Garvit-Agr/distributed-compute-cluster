@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
         printf("[Client] No discovery reply, using fallback %s:%d\n", ip, port);
     }
 
-    int fd=socket(AF_INET, SOCK_STREAM, 0); // SOCK_STREAM = tcp
+    volatile int fd=socket(AF_INET, SOCK_STREAM, 0); // SOCK_STREAM = tcp, volatile because the listener thread swaps it after a reconnect
     if (fd<0) die("socket failed");
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     strncpy(lp.username, name, sizeof(lp.username)-1); // memset left a 0 at the end already
     if (send_packet(fd, MSG_CLIENT_LOGIN, &lp, sizeof(lp))<0) die("client: login send failed");
     printf("Logged in as %s.\n", name);
-    start_event_listener_thread(fd);
+    start_event_listener_thread(&fd, name, dport);
 
     // one command per line till stdin ends (ctrl+d)
     char line[512];
@@ -120,6 +120,6 @@ int main(int argc, char **argv) {
         line[strcspn(line, "\n")]=0;
         if (line[0]) handle_user_command(line, fd);
     }
-    close(fd);
+    // no close(fd) here, it would wake the listener into a reconnect, exiting closes the socket anyway
     return 0;
 }
