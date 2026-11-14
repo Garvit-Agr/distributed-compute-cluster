@@ -167,3 +167,15 @@ int job_append_log_chunk(unsigned int job_id,const char *data,uint32_t len){
     pthread_mutex_unlock(&job_table_lock);
     return result;
 }
+
+// copies a job's output into out,returns its length (0 if none or no such job)
+int job_copy_log(unsigned int job_id,char *out){
+    int log_len=0;
+    pthread_mutex_lock(&job_table_lock);
+    if(job_id >= 1 && job_id <= job_count && job_table[job_id-1]->log_len>0){
+        log_len=job_table[job_id-1]->log_len;
+        memcpy(out,job_table[job_id-1]->log_buf,log_len);
+    }
+    pthread_mutex_unlock(&job_table_lock);
+    return log_len;
+}

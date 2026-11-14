@@ -12,6 +12,15 @@ int tcp_port=0;
 int discovery_port=DEFAULT_DISCOVERY_PORT;
 sched_algo_t scheduler_algo=ALGO_FIFO;
 
+// from queue.c
+int job_copy_log(unsigned int job_id,char *out);
+
+// logs reply,is_eof followed by the output bytes
+struct logs_reply {
+    struct logs_resp_payload head;
+    char data[LOG_BUFFER_SIZE];
+};
+
 // logged in clients,so [Event] lines reach the right user
 #define MAX_CLIENTS 64
 struct client_session {
@@ -197,6 +206,40 @@ void handle_nodes(int fd){
     send_packet(fd,MSG_NODES_RESP,table,strlen(table)+1);
 }
 
+// sends the job's state,worker and exit code,found is 0 if there is no such job
+void handle_status(int fd,void *payload,uint32_t len){
+    if(len<sizeof(struct status_req_payload)){
+        return;
+    }
+    struct status_req_payload *req=payload;
+
+    struct status_resp_payload resp;
+    memset(&resp,0,sizeof(resp));
+    resp.job_id=req->job_id;
+    job_t *job=job_table_lookup(req->job_id);
+    if(job!=NULL){
+        resp.found=1;
+        resp.state=job->state;
+        resp.assigned_worker_id=job->assigned_worker_id;
+        resp.exit_code=job->exit_code;
+        strcpy(resp.owner,job->owner);
+    }
+    send_packet(fd,MSG_STATUS_RESP,&resp,sizeof(resp));
+}
+
+// sends the job's saved output
+void handle_logs(int fd,void *payload,uint32_t len){
+    if(len<sizeof(struct logs_req_payload)){
+        return;
+    }
+    struct logs_req_payload *req=payload;
+
+    struct logs_reply reply;
+    reply.head.is_eof=1;
+    int log_len=job_copy_log(req->job_id,reply.data);
+    send_packet(fd,MSG_LOGS_RESP,&reply,sizeof(reply.head)+log_len);
+}
+
 // sends an [Event] line to every client logged in as this user
 void push_event(const char *username,const char *text){
     pthread_mutex_lock(&clients_lock);
@@ -266,6 +309,12 @@ void *handle_connection(void *arg){
         }
         else if(hdr.type==MSG_NODES_REQ){
             handle_nodes(fd);
+        }
+        else if(hdr.type==MSG_STATUS_REQ){
+            handle_status(fd,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_LOGS_REQ){
+            handle_logs(fd,payload,hdr.payload_len);
         }
         else if(hdr.type==MSG_LOG_CHUNK){
             handle_log_chunk(payload,hdr.payload_len);
