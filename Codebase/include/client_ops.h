@@ -4,7 +4,7 @@
 // 1 if it's 1 to 31 chars of letters, digits, _ - or . else 0
 int validate_username(const char *username);
 
-extern int logs_job; // job id of the latest logs request, set in commands.c and used for the footer
+extern volatile int logs_job; // job id of the latest logs request, set in commands.c and used for the footer, ctrl+c sets it to -1
 
 // prints msg on stderr and exits
 void die(char *msg);

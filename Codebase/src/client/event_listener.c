@@ -1,4 +1,5 @@
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,7 @@
 #include "job.h"
 #include "client_ops.h"
 
-int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it
+volatile int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it, -1 after ctrl+c
 
 // job_state_t values in order, so the number in a status reply becomes a name
 static const char *state_name[]={"WAITING", "QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "LOST", "FAILED_PERMANENT"};
@@ -54,12 +55,21 @@ static void *listener_main(void *arg) {
     int fd=*(int *)arg;
     free(arg); // the starter malloc'd it just for us, the value is copied out so free it now
 
+    sigset_t block; // ctrl+c should interrupt main's fgets, not this thread's recv
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &block, NULL);
+
     while (1) {
         struct msg_header hdr;
         void *payload=NULL;
         if (recv_packet(fd, &hdr, &payload)<0) {
             printf("\n[Client] Scheduler disconnected.\n");
             break;
+        }
+        if (hdr.type==MSG_LOGS_RESP && logs_job==-1) { // ctrl+c stopped the follow, drop the rest of the stream quietly
+            free(payload);
+            continue;
         }
         printf("\r\033[K"); // \r goes to column 0 and \033[K clears the line, so this does not land on a half typed command
         show_packet(&hdr, payload);

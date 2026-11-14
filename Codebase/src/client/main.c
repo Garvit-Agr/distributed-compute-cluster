@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,14 @@
 
 #include "protocol.h"
 #include "client_ops.h"
+
+// ctrl+c, stops showing logs -f output and lets the prompt come back instead of killing the client
+void handle_sigint(int sig) {
+    (void)sig; // not needed
+    logs_job=-1; // the listener drops log packets while this is -1
+    ssize_t r=write(STDOUT_FILENO, "\n", 1); // write is safe inside a signal handler, printf is not
+    (void)r;
+}
 
 // message on stderr, then exit with 1
 void die(char *msg) {
@@ -32,6 +41,12 @@ int main(int argc, char **argv) {
     int i=1;
 
     signal(SIGPIPE, SIG_IGN); // a send to a closed socket should fail with an error, not kill the client
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler=handle_sigint;
+    // sa_flags stays 0 on purpose, no SA_RESTART, so ctrl+c cuts fgets short instead of letting it carry on
+    sigaction(SIGINT, &sa, NULL);
 
     // <ip> <port> comes first if given, it is only the fallback
     if (argc>=3 && argv[1][0]!='-') {
@@ -95,7 +110,13 @@ int main(int argc, char **argv) {
     while (1) {
         printf("client> ");
         fflush(stdout);
-        if (!fgets(line, sizeof(line), stdin)) break;
+        if (!fgets(line, sizeof(line), stdin)) {
+            if (ferror(stdin) && errno==EINTR) { // ctrl+c cut fgets short, that is not the end of input
+                clearerr(stdin); // fgets keeps failing till the error flag is wiped
+                continue;
+            }
+            break; // real end of input (ctrl+d)
+        }
         line[strcspn(line, "\n")]=0;
         if (line[0]) handle_user_command(line, fd);
     }
