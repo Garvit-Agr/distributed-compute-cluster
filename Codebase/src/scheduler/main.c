@@ -341,12 +341,14 @@ void *handle_connection(void *arg){
     while(recv_packet(fd,&hdr,&payload)==0){
         if(hdr.type==MSG_WORKER_REGISTER){
             worker_id=handle_worker_register(fd,payload,hdr.payload_len);
+            run_scheduling_pass(scheduler_algo);
         }
         else if(hdr.type==MSG_CLIENT_LOGIN){
             handle_client_login(fd,payload,hdr.payload_len);
         }
         else if(hdr.type==MSG_JOB_SUBMIT){
             handle_job_submit(fd,payload,hdr.payload_len);
+            run_scheduling_pass(scheduler_algo);
         }
         else if(hdr.type==MSG_NODES_REQ){
             handle_nodes(fd);
@@ -362,6 +364,7 @@ void *handle_connection(void *arg){
         }
         else if(hdr.type==MSG_JOB_COMPLETE){
             handle_job_complete(payload,hdr.payload_len);
+            run_scheduling_pass(scheduler_algo);
         }
         free(payload);
     }
@@ -373,6 +376,15 @@ void *handle_connection(void *arg){
     remove_client(fd);
     close(fd);
     return NULL;
+}
+
+// runs the pass every second too,so no waiting job gets missed
+void *tick_thread(void *arg){
+    while(1){
+        run_scheduling_pass(scheduler_algo);
+        sleep(1);
+    }
+    return arg;
 }
 
 int main(int argc,char *argv[]){
@@ -406,6 +418,9 @@ int main(int argc,char *argv[]){
         log_line("SCHEDULER","Discovery responder listening on UDP port %d.",discovery_port);
     }
     log_line("SCHEDULER","Listening for incoming connections...");
+
+    pthread_t tick;
+    pthread_create(&tick,NULL,tick_thread,NULL);
 
     while(1){
         int fd=accept(listen_fd,NULL,NULL);
