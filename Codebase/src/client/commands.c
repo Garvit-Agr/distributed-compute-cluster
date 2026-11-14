@@ -67,6 +67,7 @@ void handle_user_command(const char *cmd_line, int server_fd) {
         if (sscanf(cmd_line, "logs %d", &p.job_id)!=1) printf("usage: logs <job_id> [-f]\n");
         else {
             p.follow=strstr(cmd_line, "-f")!=NULL; // -f anywhere on the line means follow
+            logs_job=p.job_id;
             r=send_packet(server_fd, MSG_LOGS_REQ, &p, sizeof(p));
         }
     }
