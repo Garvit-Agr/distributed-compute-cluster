@@ -47,22 +47,15 @@ void send_to_followers(int job_id,const char *data,int len,int is_eof){
     }
 }
 
-// true if the port is a number from 1 to 65535
-int valid_port(int port){
-    if(port>=1 && port<=65535){
-        return 1;
-    }
-    return 0;
-}
-
 // reads ./scheduler <port> <FIFO|PRIORITY> [-discovery-port <port>],0 if ok,-1 if not
 int parse_args(int argc,char *argv[]){
     if(argc!=3 && argc!=5){
         return -1;
     }
 
+    // ports go from 1 to 65535
     tcp_port=atoi(argv[1]);
-    if(!valid_port(tcp_port)){
+    if(tcp_port<1 || tcp_port>65535){
         return -1;
     }
 
@@ -81,7 +74,7 @@ int parse_args(int argc,char *argv[]){
             return -1;
         }
         discovery_port=atoi(argv[4]);
-        if(!valid_port(discovery_port)){
+        if(discovery_port<1 || discovery_port>65535){
             return -1;
         }
     }
@@ -99,17 +92,12 @@ int open_listen_socket(int port){
     int yes=1;
     setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
 
-    struct sockaddr_in addr;
-    memset(&addr,0,sizeof(addr));
+    struct sockaddr_in addr={0};
     addr.sin_family=AF_INET;
     addr.sin_addr.s_addr=htonl(INADDR_ANY);
     addr.sin_port=htons(port);
 
-    if(bind(fd,(struct sockaddr *)&addr,sizeof(addr))==-1){
-        close(fd);
-        return -1;
-    }
-    if(listen(fd,64)==-1){
+    if(bind(fd,(struct sockaddr *)&addr,sizeof(addr))==-1 || listen(fd,64)==-1){
         close(fd);
         return -1;
     }
@@ -187,8 +175,7 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     struct job_submit_payload *req=payload;
 
     // fill a new job from the request
-    job_t job;
-    memset(&job,0,sizeof(job));
+    job_t job={0};
     find_username(fd,job.owner);
     strncpy(job.binary_path,req->binary_path,255);
     job.req_cores=req->cores;
@@ -230,8 +217,7 @@ void handle_status(int fd,void *payload,uint32_t len){
     }
     struct status_req_payload *req=payload;
 
-    struct status_resp_payload resp;
-    memset(&resp,0,sizeof(resp));
+    struct status_resp_payload resp={0};
     resp.job_id=req->job_id;
     job_t *job=job_table_lookup(req->job_id);
     if(job!=NULL){
@@ -311,16 +297,18 @@ void handle_job_complete(void *payload,uint32_t len){
         return;
     }
 
-    char text[128];
+    // it worked only if it exited with 0,wasn't killed and didn't time out
+    char *result="COMPLETED";
+    job_state_t state=JOB_COMPLETED;
+    if(done->exit_code!=0 || done->term_signal!=0 || done->timed_out!=0){
+        result="FAILED";
+        state=JOB_FAILED;
+    }
     job->exit_code=done->exit_code;
-    if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
-        job_table_update_state(done->job_id,JOB_COMPLETED);
-        snprintf(text,sizeof(text),"[Event] Job %d COMPLETED (exit code %d)\n",done->job_id,done->exit_code);
-    }
-    else{
-        job_table_update_state(done->job_id,JOB_FAILED);
-        snprintf(text,sizeof(text),"[Event] Job %d FAILED (exit code %d)\n",done->job_id,done->exit_code);
-    }
+    job_table_update_state(done->job_id,state);
+
+    char text[128];
+    sprintf(text,"[Event] Job %d %s (exit code %d)\n",done->job_id,result,done->exit_code);
     worker_release_resources(job->assigned_worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
     push_event(job->owner,text);
 
