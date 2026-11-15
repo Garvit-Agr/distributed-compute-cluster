@@ -1,12 +1,21 @@
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <dirent.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include "common.h"
 #include "protocol.h"
 #include "worker_ops.h"
 
 // from sandbox.c, 0 ok, -1 means don't run the job
 int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec);
+
+// from main.c, "WORKER <id>" once registered
+extern char worker_tag[];
 
 // fork the job, child locks itself down then becomes the program
 pid_t spawn_sandboxed_job(const struct job_assign_payload *job, const char *bin_path)
@@ -38,4 +47,95 @@ pid_t spawn_sandboxed_job(const struct job_assign_payload *job, const char *bin_
     }
 
     return pid;
+}
+
+// deletes every file in the job folder, then the folder itself
+static void remove_job_dir(int job_id)
+{
+    char dir_path[256], file_path[512];
+    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
+
+    DIR *d = opendir(dir_path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            snprintf(file_path, sizeof(file_path), "%s/%s", dir_path, e->d_name);
+            unlink(file_path);
+        }
+        closedir(d);
+    }
+    rmdir(dir_path);
+}
+
+// parent side: start the job, babysit it, report how it ended, clean up
+int execute_and_monitor_job(const struct job_assign_payload *job, const char *bin_path, int scheduler_fd)
+{
+    struct job_complete_payload done = { job->job_id, 0, 0, 0 };
+    char log_path[256];
+    snprintf(log_path, sizeof(log_path), "/tmp/osn_job_%d/output.log", job->job_id);
+
+    log_line(worker_tag, "Job %d ASSIGNED, forking...", job->job_id);
+    pid_t pid = spawn_sandboxed_job(job, bin_path);
+    if (pid < 0) {
+        done.exit_code = -1;
+        send_packet(scheduler_fd, MSG_JOB_COMPLETE, &done, sizeof(done));
+        remove_job_dir(job->job_id);
+        return -1;
+    }
+
+    // 1. let Member C's streamer start reading output.log
+    start_log_streamer(job->job_id, scheduler_fd, log_path);
+
+    // 2. poll with WNOHANG so we can watch the clock while the job runs
+    int status = 0;
+    time_t start_time = time(NULL);
+    while (1) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || r < 0)
+            break;
+
+        // 3. past the wall-clock limit, kill it, next waitpid picks it up
+        if (!done.timed_out && time(NULL) - start_time > job->time_sec) {
+            kill(pid, SIGKILL);
+            done.timed_out = 1;
+        }
+
+#ifdef __APPLE__
+        // macOS ignores RLIMIT_AS, so watch resident memory ourselves
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti) &&
+            ti.pti_resident_size > (uint64_t)job->ram_mb * 1024 * 1024)
+            kill(pid, SIGKILL);
+#endif
+
+        usleep(100000);
+    }
+
+    // 4. how did it die
+    if (WIFEXITED(status)) {
+        done.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        done.term_signal = WTERMSIG(status);
+        // hitting RLIMIT_CPU (SIGXCPU, or SIGKILL at the hard limit) is reported as a timeout too
+        if (done.term_signal == SIGXCPU ||
+            (done.term_signal == SIGKILL && time(NULL) - start_time >= job->time_sec))
+            done.timed_out = 1;
+    }
+
+    if (done.timed_out)
+        log_line(worker_tag, "Job %d FAILED. Wall-clock timeout exceeded (%ds limit).", job->job_id, job->time_sec);
+    else if (done.term_signal)
+        log_line(worker_tag, "Job %d FAILED. Terminated by signal %d.", job->job_id, done.term_signal);
+    else
+        log_line(worker_tag, "Job %d finished with exit code %d.", job->job_id, done.exit_code);
+
+    // 5. last output out, then tell the scheduler
+    stop_and_flush_log_streamer(job->job_id, scheduler_fd, log_path);
+    send_packet(scheduler_fd, MSG_JOB_COMPLETE, &done, sizeof(done));
+
+    // 6. clean up the sandbox folder
+    remove_job_dir(job->job_id);
+    return 0;
 }

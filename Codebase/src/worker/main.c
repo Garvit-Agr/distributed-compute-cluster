@@ -5,6 +5,9 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include "common.h"
 #include "protocol.h"
 #include "worker_ops.h"
@@ -54,6 +57,69 @@ static int register_with_scheduler(int fd, int cores, int ram_mb, int gpus)
     snprintf(worker_tag, sizeof(worker_tag), "WORKER %d", worker_id);
     free(payload);
     return 0;
+}
+
+// what one job thread needs
+struct job_thread_arg {
+    struct job_assign_payload job;
+    char bin_path[512];
+    int sched_fd;
+};
+
+static void *job_thread(void *p)
+{
+    struct job_thread_arg *a = p;
+    execute_and_monitor_job(&a->job, a->bin_path, a->sched_fd);
+    free(a);
+    return NULL;
+}
+
+// save the binary into the job folder (unless it's a PATH command) and start a job thread
+static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
+{
+    if (len < sizeof(struct job_assign_payload))
+        return;
+
+    struct job_thread_arg *a = malloc(sizeof(*a));
+    if (a == NULL)
+        return;
+    memcpy(&a->job, payload, sizeof(a->job));
+    a->job.binary_name[sizeof(a->job.binary_name) - 1] = '\0';
+    a->sched_fd = sched_fd;
+
+    if (a->job.is_path_cmd) {
+        // bare command like ls, execvp finds it in PATH
+        snprintf(a->bin_path, sizeof(a->bin_path), "%s", a->job.binary_name);
+    } else {
+        // binary bytes follow the struct, write them as /tmp/osn_job_<id>/<name> with 0755
+        if (len - sizeof(a->job) < a->job.binary_size) {
+            free(a);
+            return;
+        }
+        char dir_path[256];
+        snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", a->job.job_id);
+        mkdir(dir_path, 0777);
+
+        const char *name = strrchr(a->job.binary_name, '/');
+        name = name ? name + 1 : a->job.binary_name;
+        snprintf(a->bin_path, sizeof(a->bin_path), "%s/%s", dir_path, name);
+
+        int fd = open(a->bin_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        if (fd < 0 || write(fd, payload + sizeof(a->job), a->job.binary_size) != (ssize_t)a->job.binary_size) {
+            if (fd >= 0)
+                close(fd);
+            free(a);
+            return;
+        }
+        close(fd);
+    }
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, job_thread, a) != 0) {
+        free(a);
+        return;
+    }
+    pthread_detach(tid);
 }
 
 int main(int argc, char *argv[])
@@ -124,10 +190,12 @@ int main(int argc, char *argv[])
              worker_id, req_cores, req_ram, req_gpu);
     log_line(worker_tag, "Waiting for jobs...");
 
-    // stay connected until the scheduler goes away, jobs get handled in later subphases
+    // each MSG_JOB_ASSIGN gets its own thread so several jobs can run at once
     struct msg_header hdr;
     void *payload = NULL;
     while (recv_packet(sched_fd, &hdr, &payload) == 0) {
+        if (hdr.type == MSG_JOB_ASSIGN)
+            handle_job_assign(sched_fd, payload, hdr.payload_len);
         free(payload);
         payload = NULL;
     }
