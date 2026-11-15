@@ -17,6 +17,10 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec);
 // from main.c, "WORKER <id>" once registered
 extern char worker_tag[];
 
+// from main.c, the running pid list used to kill jobs on disconnect
+void track_pid(pid_t pid);
+void untrack_pid(pid_t pid);
+
 // fork the job, child locks itself down then becomes the program
 pid_t spawn_sandboxed_job(const struct job_assign_payload *job, const char *bin_path)
 {
@@ -85,6 +89,8 @@ int execute_and_monitor_job(const struct job_assign_payload *job, const char *bi
         return -1;
     }
 
+    track_pid(pid);
+
     // 1. let Member C's streamer start reading output.log
     start_log_streamer(job->job_id, scheduler_fd, log_path);
 
@@ -112,6 +118,8 @@ int execute_and_monitor_job(const struct job_assign_payload *job, const char *bi
 
         usleep(100000);
     }
+
+    untrack_pid(pid);
 
     // 4. how did it die
     if (WIFEXITED(status)) {
