@@ -1,42 +1,174 @@
+#include <stdio.h>
+#include <string.h>
+#include <pthread.h>
 #include "worker_info.h"
 
-// stubs for now, real table comes later
+#define MAX_WORKERS 64
+
+// the registry, only reachable through the functions below
+static struct worker_node cluster[MAX_WORKERS];
+static int next_worker_id = 1001;
+static pthread_mutex_t table_lock;
+
+// finds the slot for an id, caller must hold the lock
+static struct worker_node *find_worker(int worker_id)
+{
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (cluster[i].worker_id == worker_id)
+            return &cluster[i];
+    }
+    return NULL;
+}
+
+static const char *state_str(worker_state_t s)
+{
+    switch (s) {
+    case WORKER_ALIVE:     return "ALIVE";
+    case WORKER_SUSPECTED: return "SUSPECTED";
+    case WORKER_DEAD:      return "DEAD";
+    case WORKER_DRAINING:  return "DRAINING";
+    }
+    return "UNKNOWN";
+}
 
 void worker_table_init(void)
 {
+    pthread_mutex_init(&table_lock, NULL);
+    memset(cluster, 0, sizeof(cluster));
 }
 
 int worker_register(int socket_fd,int cores,int ram_mb,int gpus)
 {
-    (void)socket_fd; (void)cores; (void)ram_mb; (void)gpus;
-    return 1001;
+    int id = -1;
+
+    pthread_mutex_lock(&table_lock);
+
+    // empty slot = never used (id 0) or a dead worker
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        struct worker_node *w = &cluster[i];
+        if (w->worker_id != 0 && w->state != WORKER_DEAD)
+            continue;
+
+        memset(w, 0, sizeof(*w));
+        w->socket_fd = socket_fd;
+        w->total_cores = w->free_cores = cores;
+        w->total_ram_mb = w->free_ram_mb = ram_mb;
+        w->total_gpus = w->free_gpus = gpus;
+        w->state = WORKER_ALIVE;
+        w->last_heartbeat = time(NULL);
+        w->worker_id = next_worker_id++;
+        id = w->worker_id;
+        break;
+    }
+
+    pthread_mutex_unlock(&table_lock);
+    return id;
 }
 
 void worker_mark_disconnected(int worker_id)
 {
-    (void)worker_id;
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w = find_worker(worker_id);
+    if (w) {
+        w->state = WORKER_DEAD;
+        w->socket_fd = -1;
+    }
+    pthread_mutex_unlock(&table_lock);
 }
 
 int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out)
 {
-    (void)cores; (void)ram_mb; (void)gpus; (void)out;
-    return -1;
+    int found = -1;
+
+    pthread_mutex_lock(&table_lock);
+
+    // first ALIVE worker with enough free cores, ram and gpus
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        struct worker_node *w = &cluster[i];
+        if (w->worker_id == 0 || w->state != WORKER_ALIVE)
+            continue;
+        if (w->free_cores >= cores && w->free_ram_mb >= ram_mb && w->free_gpus >= gpus) {
+            *out = *w;
+            found = 0;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&table_lock);
+    return found;
 }
 
 int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus)
 {
-    (void)worker_id; (void)cores; (void)ram_mb; (void)gpus;
-    return 0;
+    int ret = -1;
+
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w = find_worker(worker_id);
+    if (w && w->free_cores >= cores && w->free_ram_mb >= ram_mb && w->free_gpus >= gpus) {
+        w->free_cores -= cores;
+        w->free_ram_mb -= ram_mb;
+        w->free_gpus -= gpus;
+        w->running_jobs_count++;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return ret;
 }
 
 void worker_release_resources(int worker_id,int cores,int ram_mb,int gpus)
 {
-    (void)worker_id; (void)cores; (void)ram_mb; (void)gpus;
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w = find_worker(worker_id);
+    if (w) {
+        w->free_cores += cores;
+        w->free_ram_mb += ram_mb;
+        w->free_gpus += gpus;
+        if (w->running_jobs_count > 0)
+            w->running_jobs_count--;
+    }
+    pthread_mutex_unlock(&table_lock);
 }
 
 int worker_format_nodes_table(char *buf,size_t len)
 {
-    if (len > 0)
-        buf[0] = '\0';
-    return 0;
+    size_t offset = 0;
+    int n;
+
+    if (len == 0)
+        return 0;
+    buf[0] = '\0';
+
+    pthread_mutex_lock(&table_lock);
+
+    n = snprintf(buf, len, "--- Cluster Status ---\n%-6s %-10s %-20s %-20s %-16s %s\n",
+                 "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
+    if (n > 0)
+        offset += n;
+
+    for (int i = 0; i < MAX_WORKERS && offset < len; i++) {
+        struct worker_node *w = &cluster[i];
+        char cores[24], ram[24], gpu[24];
+
+        if (w->worker_id == 0 || w->state == WORKER_DEAD)
+            continue;
+
+        snprintf(cores, sizeof(cores), "%d / %d", w->free_cores, w->total_cores);
+        snprintf(ram, sizeof(ram), "%d / %d", w->free_ram_mb, w->total_ram_mb);
+        snprintf(gpu, sizeof(gpu), "%d / %d", w->free_gpus, w->total_gpus);
+
+        n = snprintf(buf + offset, len - offset, "%-6d %-10s %-20s %-20s %-16s %d\n",
+                     w->worker_id, state_str(w->state), cores, ram, gpu, w->running_jobs_count);
+        if (n > 0)
+            offset += n;
+    }
+
+    if (offset < len)
+        offset += snprintf(buf + offset, len - offset, "----------------------\n");
+
+    pthread_mutex_unlock(&table_lock);
+
+    // snprintf reports what it wanted to write, cap at what actually fit
+    if (offset >= len)
+        offset = len - 1;
+    return (int)offset;
 }
