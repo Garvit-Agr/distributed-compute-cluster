@@ -1,0 +1,137 @@
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+
+#include "protocol.h"
+#include "job.h"
+#include "client_ops.h"
+
+volatile int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it, -1 after ctrl+c
+
+// job_state_t values in order, so the number in a status reply becomes a name
+static const char *state_name[]={"WAITING", "QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "LOST", "FAILED_PERMANENT"};
+
+// prints one packet the way the spec shows it, login acks print nothing
+static void show_packet(struct msg_header *hdr, void *payload) {
+    if (hdr->type==MSG_JOB_SUBMIT_ACK && hdr->payload_len>=sizeof(struct submit_ack_payload)) {
+        struct submit_ack_payload *p=payload;
+        if (p->status==QUEUE_FULL) printf("[Client] Queue is full, job not submitted.\n");
+        else {
+            printf("[Client] Job submitted.\n");
+            printf("[Client] Job ID assigned: %d\n", p->job_id);
+        }
+    }
+    else if (hdr->type==MSG_STATUS_RESP && hdr->payload_len>=sizeof(struct status_resp_payload)) {
+        struct status_resp_payload *p=payload;
+        if (!p->found) printf("[Client] Job %d not found.\n", p->job_id);
+        else {
+            const char *sn=(unsigned)p->state<sizeof(state_name)/sizeof(state_name[0]) ? state_name[p->state] : "UNKNOWN";
+            printf("[Job %d] Status: %s\n", p->job_id, sn);
+            printf("[Job %d] User: %s\n", p->job_id, p->owner);
+            if (p->assigned_worker_id>0) printf("[Job %d] Assigned to: Worker %d\n", p->job_id, p->assigned_worker_id);
+            else printf("[Job %d] Assigned to: None\n", p->job_id);
+            if (p->state==JOB_COMPLETED || p->state==JOB_FAILED) printf("[Job %d] Exit code: %d\n", p->job_id, p->exit_code);
+        }
+    }
+    else if (hdr->type==MSG_NODES_RESP || hdr->type==MSG_EVENT_PUSH) {
+        if (payload) { // the scheduler's text already ends with a newline, add one only if it forgot
+            char *text=payload;
+            size_t n=strlen(text);
+            printf("%s%s", text, (n>0 && text[n-1]=='\n') ? "" : "\n");
+        }
+    }
+    else if (hdr->type==MSG_LOGS_RESP && hdr->payload_len>=sizeof(struct logs_resp_payload)) {
+        struct logs_resp_payload *p=payload;
+        int n=hdr->payload_len-sizeof(*p); // the raw log bytes come right after the struct
+        if (n>0) printf("%.*s", n, (char *)payload+sizeof(*p)); // %.*s takes the length first, then the bytes
+        if (p->is_eof) printf("-- Job %d finished --\n", logs_job);
+    }
+}
+
+// what the listener needs to reconnect, malloc'd by the starter and kept for as long as the client runs
+struct listener_ctx {
+    volatile int *fd_ptr; // main's socket variable, we swap in the new fd after a reconnect
+    char username[64];
+    int discovery_port;
+};
+
+// finds the scheduler again, connects and logs in again, keeps trying till it works
+static void reconnect_to_scheduler(struct listener_ctx *ctx) {
+    printf("\r\033[K[Client] Scheduler disconnected. Attempting to reconnect...\n");
+    close(*ctx->fd_ptr); // the old socket is dead, give the fd back
+
+    while (1) {
+        char ip[INET_ADDRSTRLEN];
+        int port;
+        if (udp_discover_scheduler(ctx->discovery_port, ip, &port)<0) { // no answer yet, wait so we don't spam the network
+            sleep(2);
+            continue;
+        }
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family=AF_INET;
+        addr.sin_port=htons(port);
+        struct login_payload lp;
+        memset(&lp, 0, sizeof(lp));
+        strncpy(lp.username, ctx->username, sizeof(lp.username)-1); // memset left a 0 at the end already
+
+        int nfd=socket(AF_INET, SOCK_STREAM, 0);
+        // && stops at the first failure, so connect only runs with a good socket and ip, login only after connect
+        if (nfd>=0 && inet_pton(AF_INET, ip, &addr.sin_addr)==1 && connect(nfd, (struct sockaddr *)&addr, sizeof(addr))==0 && send_packet(nfd, MSG_CLIENT_LOGIN, &lp, sizeof(lp))>=0) {
+            *ctx->fd_ptr=nfd; // main picks this up the next time it sends something
+            break;
+        }
+        if (nfd>=0) close(nfd);
+        sleep(2);
+    }
+    printf("[Client] Reconnected to Scheduler.\nclient> ");
+    fflush(stdout);
+}
+
+// reads every packet the scheduler sends, reconnects whenever the connection drops
+static void *listener_main(void *arg) {
+    struct listener_ctx *ctx=arg;
+
+    sigset_t block; // ctrl+c should interrupt main's fgets, not this thread's recv
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &block, NULL);
+
+    while (1) {
+        struct msg_header hdr;
+        void *payload=NULL;
+        if (recv_packet(*ctx->fd_ptr, &hdr, &payload)<0) {
+            reconnect_to_scheduler(ctx);
+            continue;
+        }
+        if (hdr.type==MSG_LOGS_RESP && logs_job==-1) { // ctrl+c stopped the follow, drop the rest of the stream quietly
+            free(payload);
+            continue;
+        }
+        printf("\r\033[K"); // \r goes to column 0 and \033[K clears the line, so this does not land on a half typed command
+        show_packet(&hdr, payload);
+        printf("client> ");
+        fflush(stdout);
+        free(payload); // recv_packet malloc'd it, free(NULL) is fine when there was no payload
+    }
+    return NULL;
+}
+
+// starts the reader thread, it lives as long as the client does
+void start_event_listener_thread(volatile int *fd_ptr, const char *username, int discovery_port) {
+    struct listener_ctx *ctx=calloc(1, sizeof(*ctx)); // our arguments die when we return, so the thread gets its own copy, calloc zeroes it
+    if (!ctx) die("malloc failed");
+    ctx->fd_ptr=fd_ptr;
+    strncpy(ctx->username, username, sizeof(ctx->username)-1);
+    ctx->discovery_port=discovery_port;
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, listener_main, ctx)) die("pthread_create failed");
+    pthread_detach(tid); // nobody joins it, detach lets the os clean up when it ends
+}
