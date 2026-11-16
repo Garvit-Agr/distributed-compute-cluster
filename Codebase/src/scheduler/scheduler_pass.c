@@ -1,0 +1,105 @@
+#include <pthread.h>
+#include "common.h"
+#include "protocol.h"
+#include "job.h"
+#include "worker_info.h"
+
+// from main.c
+void push_event(const char *username,const char *text);
+
+// only one pass runs at a time,so a job never gets two workers
+pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
+
+// sends the job to its worker,the binary bytes go right after it
+void send_job_assign(job_t *job,int fd){
+    struct job_assign_payload head={0};
+    char *bin=NULL;
+    uint32_t size=0;
+
+    // PATH commands like ls send no bytes
+    head.is_path_cmd=is_path_command(job->binary_path);
+    if(head.is_path_cmd==0){
+        read_binary_file(job->binary_path,&bin,&size);
+    }
+    head.job_id=job->job_id;
+    strncpy(head.binary_name,job->binary_path,255);
+    head.ram_mb=job->req_ram_mb;
+    head.time_sec=job->time_limit_sec;
+    head.binary_size=size;
+
+    char *packet=malloc(sizeof(head)+size);
+    memcpy(packet,&head,sizeof(head));
+    if(size>0){
+        memcpy(packet+sizeof(head),bin,size);
+    }
+    send_packet(fd,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
+    free(packet);
+    free(bin);
+}
+
+// priority after aging,goes 1 better every AGING_INTERVAL_SEC queued,never below 1
+int effective_priority(job_t *job,time_t now){
+    int waited=(now-job->queue_enter_time)/AGING_INTERVAL_SEC;
+    int prio=job->base_prio-waited;
+    if(prio<1){
+        prio=1;
+    }
+    return prio;
+}
+
+// fills out with queued job ids in the order the pass tries them,returns the count
+int order_queued_jobs(sched_algo_t algo,unsigned int *out,int max){
+    int count=queue_snapshot(out,max);
+    if(algo==ALGO_FIFO){
+        return count;
+    }
+    time_t now=time(NULL);
+    for(int i=1;i<count;i++){
+        unsigned int id=out[i];
+        int prio=effective_priority(job_table_lookup(id),now);
+        int j=i;
+        while(j > 0 && effective_priority(job_table_lookup(out[j-1]),now) > prio){
+            out[j]=out[j-1];
+            j--;
+        }
+        out[j]=id;
+    }
+    return count;
+}
+
+// goes over the queue in order and gives each job a worker with room for it
+void run_scheduling_pass(sched_algo_t algo){
+    pthread_mutex_lock(&pass_lock);
+    unsigned int ids[MAX_QUEUE_SIZE];
+    int count=order_queued_jobs(algo,ids,MAX_QUEUE_SIZE);
+
+    for(int i=0;i<count;i++){
+        job_t *job=job_table_lookup(ids[i]);
+        struct worker_node worker;
+
+        // match: a worker with enough free cores,RAM and GPUs,then reserve them
+        int found=worker_find_match(job->req_cores,job->req_ram_mb,job->req_gpus,&worker);
+        if(found==0){
+            found=worker_allocate_resources(worker.worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+        }
+
+        if(found==0){
+            // choose: the job leaves the queue and runs on this worker
+            queue_remove(job->job_id);
+            job->assigned_worker_id=worker.worker_id;
+            job_table_update_state(job->job_id,JOB_RUNNING);
+            send_job_assign(job,worker.socket_fd);
+
+            // tell the owner it started
+            char msg[100];
+            int w=worker.worker_id;
+            sprintf(msg,"[Event] Job %u RUNNING on Worker %d.\n",job->job_id,w);
+            push_event(job->owner,msg);
+        }
+        else if(algo==ALGO_FIFO){
+            // no match: FIFO waits until the job at the head fits
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pass_lock);
+}
