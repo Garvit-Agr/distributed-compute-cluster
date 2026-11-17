@@ -48,7 +48,10 @@ typedef enum {
     MSG_CACHE_HIT,
     MSG_CACHE_REPORT,
     MSG_CRON_LIST,
-    MSG_CRON_CANCEL
+    MSG_CRON_CANCEL,
+
+    // scheduler -> client: answer to cancel
+    MSG_CANCEL_RESP
 } msg_type_t;
 
 // fixed header sent before every payload
