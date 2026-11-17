@@ -110,6 +110,23 @@ struct job_complete_payload {
     int32_t exit_code;
     int32_t term_signal;
     int32_t timed_out;
+    int32_t was_cancelled; // 1 if the worker killed it because of MSG_CANCEL
+    int32_t reserved;
+    uint64_t peak_ram_mb; // final numbers,so even very short jobs have them
+    uint64_t page_faults;
+    uint64_t cpu_time_ms;
+    char reason[128]; // plain English diagnosis,empty on success
+};
+
+// client -> scheduler and scheduler -> worker: job to cancel
+struct cancel_payload {
+    int32_t job_id;
+};
+
+// scheduler -> client: answer to cancel
+struct cancel_resp_payload {
+    int32_t ok; // 1 accepted,0 error
+    char message[128]; // like "Job 9 does not exist"
 };
 
 // scheduler -> client: status is 0 or QUEUE_FULL
@@ -131,6 +148,13 @@ struct status_resp_payload {
     int32_t assigned_worker_id;
     int32_t exit_code;
     char owner[32];
+    int32_t retry_count;
+    int32_t ram_limit_mb; // for "45MB / 1024MB Limit"
+    uint64_t cur_ram_mb;
+    uint64_t peak_ram_mb;
+    uint64_t page_faults;
+    uint64_t cpu_time_ms;
+    char fail_reason[128];
 };
 
 // client -> scheduler: follow is 1 for logs -f
