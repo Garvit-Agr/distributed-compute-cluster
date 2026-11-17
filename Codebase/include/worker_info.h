@@ -36,6 +36,7 @@ struct worker_node {
     int running_jobs_count;
     double cpu_load_pct;
     time_t last_heartbeat;
+    int missed_heartbeats; // in a row,MAX_MISSED_HEARTBEATS means DEAD
 
     // binaries already cached on this worker
     char cached_shas[MAX_CACHED_BINARIES][SHA_HEX_LEN];
@@ -62,5 +63,23 @@ void worker_release_resources(int worker_id,int cores,int ram_mb,int gpus);
 
 // writes the nodes table text into buf, returns the bytes written
 int worker_format_nodes_table(char *buf,size_t len);
+
+// saves a heartbeat,SUSPECTED goes back to ALIVE, -1 if unknown worker
+int worker_heartbeat(int worker_id,double cpu_load_pct,int running_jobs);
+
+// stops giving this worker new jobs
+void worker_set_draining(int worker_id);
+
+// the only way to send to a worker,one lock per worker so bytes never mix, -1 if unknown or DEAD
+int worker_send(int worker_id,uint32_t type,const void *payload,uint32_t len);
+
+// thread that checks for missed heartbeats every HEARTBEAT_INTERVAL_SEC
+void start_heartbeat_monitor(void);
+
+// puts the jobs of a dead worker back in the queue (job_rescue.c)
+void rescue_dead_worker_jobs(int worker_id);
+
+// least busy ALIVE worker that fits, returns how many fit, runner_up is set if more than 1
+int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up);
 
 #endif

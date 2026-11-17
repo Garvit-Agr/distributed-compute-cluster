@@ -149,6 +149,29 @@ struct discover_resp_payload {
     int32_t tcp_port;
 };
 
+// most running jobs one heartbeat can report
+#define MAX_JOBS_PER_HEARTBEAT 64
+
+// one running job's live numbers,inside every heartbeat
+struct job_telemetry {
+    int32_t job_id;
+    int32_t reserved; // keeps the uint64 fields 8-byte aligned
+    uint64_t cur_ram_mb;
+    uint64_t peak_ram_mb;
+    uint64_t page_faults;
+    uint64_t cpu_time_ms;
+};
+
+// worker -> scheduler: every HEARTBEAT_INTERVAL_SEC
+struct heartbeat_payload {
+    int32_t worker_id;
+    int32_t running_jobs;
+    double cpu_load_pct; // 0 to 100
+    int32_t n_jobs; // filled entries in jobs[]
+    int32_t reserved;
+    struct job_telemetry jobs[MAX_JOBS_PER_HEARTBEAT];
+};
+
 // send/recv exactly len bytes,0 on success,-1 on error
 int send_all(int fd, const void *buf, size_t len);
 int recv_all(int fd, void *buf, size_t len);
