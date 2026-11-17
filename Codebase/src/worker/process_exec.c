@@ -76,7 +76,9 @@ static void remove_job_dir(int job_id)
 // parent side: start the job, babysit it, report how it ended, clean up
 int execute_and_monitor_job(const struct job_assign_payload *job, const char *bin_path, int scheduler_fd)
 {
-    struct job_complete_payload done = { job->job_id, 0, 0, 0 };
+    struct job_complete_payload done;
+    memset(&done, 0, sizeof(done));
+    done.job_id = job->job_id;
     char log_path[256];
     snprintf(log_path, sizeof(log_path), "/tmp/osn_job_%d/output.log", job->job_id);
 
@@ -146,4 +148,19 @@ int execute_and_monitor_job(const struct job_assign_payload *job, const char *bi
     // 6. clean up the sandbox folder
     remove_job_dir(job->job_id);
     return 0;
+}
+
+// stub: 0 means no jobs collected
+int collect_job_telemetry(struct job_telemetry *out, int max)
+{
+    (void)out;
+    (void)max;
+    return 0;
+}
+
+// stub: -1 means the job is not running here
+int cancel_running_job(int job_id)
+{
+    (void)job_id;
+    return -1;
 }
