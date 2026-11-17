@@ -20,6 +20,9 @@
 // seconds between worker heartbeats
 #define HEARTBEAT_INTERVAL_SEC 2
 
+// missed heartbeats in a row before a worker is DEAD
+#define MAX_MISSED_HEARTBEATS 3
+
 // seconds queued per priority boost
 #define AGING_INTERVAL_SEC 10
 
