@@ -47,6 +47,9 @@ typedef struct job_t {
     time_t queue_enter_time; // aging counts from here
     char *log_buf; // job output kept by the scheduler, up to LOG_BUFFER_SIZE bytes
     size_t log_len; // bytes used in log_buf
+    size_t log_head; // ring buffer start inside log_buf
+    int cancel_requested; // cancel sent to the worker, waiting for its MSG_JOB_COMPLETE
+    char cancelled_by[32]; // username, for "(requested by mdot)"
 
     // live numbers from heartbeats (M2), peak stays after it ends
     uint64_t cur_ram_mb;
@@ -80,6 +83,20 @@ void run_scheduling_pass(sched_algo_t algo);
 job_t *job_table_register(const job_t *job); // copies the job, gives it the next id, returns the copy
 job_t *job_table_lookup(unsigned int job_id); // NULL if there is no such job
 int job_table_update_state(unsigned int job_id, job_state_t state); // 0 ok, -1 no such job
+
+// client_requests.c, the scheduler side that talks to clients
+void handle_client_login(int fd, void *payload, uint32_t len);
+void remove_client(int fd); // drops its session when the client disconnects
+void find_username(int fd, char *out); // copies the username logged in on fd, "" if none
+void push_event(const char *username, const char *text); // sends an [Event] line to every session of that user
+void send_to_followers(int job_id, const char *data, int len, int is_eof); // log chunk to every logs -f on this job
+void handle_status(int fd, void *payload, uint32_t len);
+void handle_logs(int fd, void *payload, uint32_t len);
+void handle_cancel(int fd, void *payload, uint32_t len);
+
+// log_buffer.c
 int job_append_log_chunk(unsigned int job_id, const char *data, uint32_t len); // 0 ok, -1 no such job
+int job_copy_log(unsigned int job_id, char *out); // copies the stored output oldest first, returns bytes copied
+void log_buffer_job_finished(unsigned int job_id); // sends eof to every follower
 
 #endif
