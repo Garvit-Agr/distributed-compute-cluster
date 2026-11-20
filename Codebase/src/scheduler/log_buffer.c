@@ -58,3 +58,8 @@ int job_copy_log(unsigned int job_id,char *out){
     pthread_mutex_unlock(&job_table_lock);
     return log_len;
 }
+
+// stub,the real one sends eof to followers in Milestone 2
+void log_buffer_job_finished(unsigned int job_id){
+    (void)job_id;
+}

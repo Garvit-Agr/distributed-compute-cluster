@@ -135,3 +135,12 @@ void push_event(const char *username,const char *text){
     }
     pthread_mutex_unlock(&clients_lock);
 }
+
+// stub,the real cancel comes in Milestone 2
+void handle_cancel(int fd,void *payload,uint32_t len){
+    (void)payload;
+    (void)len;
+    struct cancel_resp_payload resp={0};
+    strcpy(resp.message,"cancel is not ready yet");
+    send_packet(fd,MSG_CANCEL_RESP,&resp,sizeof(resp));
+}

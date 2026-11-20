@@ -4,14 +4,11 @@
 #include "job.h"
 #include "worker_info.h"
 
-// from main.c
-void push_event(const char *username,const char *text);
-
 // only one pass runs at a time,so a job never gets two workers
 pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 
 // sends the job to its worker,the binary bytes go right after it
-void send_job_assign(job_t *job,int fd){
+void send_job_assign(job_t *job,int worker_id){
     struct job_assign_payload head={0};
     char *bin=NULL;
     uint32_t size=0;
@@ -32,7 +29,7 @@ void send_job_assign(job_t *job,int fd){
     if(size>0){
         memcpy(packet+sizeof(head),bin,size);
     }
-    send_packet(fd,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
+    worker_send(worker_id,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
     free(packet);
     free(bin);
 }
@@ -88,7 +85,7 @@ void run_scheduling_pass(sched_algo_t algo){
             queue_remove(job->job_id);
             job->assigned_worker_id=worker.worker_id;
             job_table_update_state(job->job_id,JOB_RUNNING);
-            send_job_assign(job,worker.socket_fd);
+            send_job_assign(job,worker.worker_id);
 
             // tell the owner it started
             char msg[100];

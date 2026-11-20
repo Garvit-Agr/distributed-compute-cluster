@@ -221,6 +221,16 @@ void *handle_connection(void *arg){
             handle_job_complete(payload,hdr.payload_len);
             run_scheduling_pass(scheduler_algo);
         }
+        else if(hdr.type==MSG_HEARTBEAT && hdr.payload_len>=sizeof(struct heartbeat_payload)){
+            struct heartbeat_payload *beat=payload;
+            worker_heartbeat(worker_id,beat->cpu_load_pct,beat->running_jobs);
+        }
+        else if(hdr.type==MSG_DRAIN){
+            worker_set_draining(worker_id);
+        }
+        else if(hdr.type==MSG_CANCEL){
+            handle_cancel(fd,payload,hdr.payload_len);
+        }
         free(payload);
     }
 

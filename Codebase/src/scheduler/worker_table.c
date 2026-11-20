@@ -2,6 +2,7 @@
 #include <string.h>
 #include <pthread.h>
 #include "worker_info.h"
+#include "protocol.h"
 
 #define MAX_WORKERS 64
 
@@ -9,6 +10,9 @@
 static struct worker_node cluster[MAX_WORKERS];
 static int next_worker_id = 1001;
 static pthread_mutex_t table_lock;
+
+// one send lock per slot,so two threads never mix their bytes on one worker's socket
+pthread_mutex_t send_lock[MAX_WORKERS];
 
 // finds the slot for an id, caller must hold the lock
 static struct worker_node *find_worker(int worker_id)
@@ -34,6 +38,9 @@ static const char *state_str(worker_state_t s)
 void worker_table_init(void)
 {
     pthread_mutex_init(&table_lock, NULL);
+    for(int i=0;i<MAX_WORKERS;i++){
+        pthread_mutex_init(&send_lock[i],NULL);
+    }
     memset(cluster, 0, sizeof(cluster));
 }
 
@@ -171,4 +178,52 @@ int worker_format_nodes_table(char *buf,size_t len)
     if (offset >= len)
         offset = len - 1;
     return (int)offset;
+}
+
+// sends to a worker under its send lock,-1 if the worker is unknown or DEAD
+int worker_send(int worker_id,uint32_t type,const void *payload,uint32_t len){
+    int slot=-1;
+    pthread_mutex_lock(&table_lock);
+    for(int i=0;i<MAX_WORKERS;i++){
+        if(cluster[i].worker_id==worker_id && cluster[i].state!=WORKER_DEAD){
+            slot=i;
+        }
+    }
+    int fd=-1;
+    if(slot!=-1){
+        fd=cluster[slot].socket_fd;
+    }
+    pthread_mutex_unlock(&table_lock);
+    if(slot==-1){
+        return -1;
+    }
+
+    pthread_mutex_lock(&send_lock[slot]);
+    int result=send_packet(fd,type,payload,len);
+    pthread_mutex_unlock(&send_lock[slot]);
+    return result;
+}
+
+// stubs,the real ones come in Milestone 2
+int worker_heartbeat(int worker_id,double cpu_load_pct,int running_jobs){
+    (void)worker_id;
+    (void)cpu_load_pct;
+    (void)running_jobs;
+    return 0;
+}
+
+void worker_set_draining(int worker_id){
+    (void)worker_id;
+}
+
+void start_heartbeat_monitor(void){
+}
+
+int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
+    (void)cores;
+    (void)ram_mb;
+    (void)gpus;
+    (void)best;
+    (void)runner_up;
+    return 0;
 }
