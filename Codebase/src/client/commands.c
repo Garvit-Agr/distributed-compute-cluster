@@ -80,3 +80,8 @@ void handle_user_command(const char *cmd_line, int server_fd) {
 
     if (r<0) printf("[Client] could not reach the scheduler\n");
 }
+
+// stub for now, event_listener.c still prints status itself, the telemetry version comes in phase 2
+void print_status_reply(const struct status_resp_payload *r) {
+    (void)r; // unused till then, keeps -Wextra quiet
+}
