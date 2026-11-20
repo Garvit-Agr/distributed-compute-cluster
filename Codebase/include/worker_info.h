@@ -49,8 +49,8 @@ void worker_table_init(void);
 // returns the new worker ID starting at 1001, -1 on error
 int worker_register(int socket_fd,int cores,int ram_mb,int gpus);
 
-// marks a worker as gone
-void worker_mark_disconnected(int worker_id);
+// marks a worker as gone,returns 1 if its jobs must be rescued
+int worker_mark_disconnected(int worker_id);
 
 // copies a qualifying ALIVE worker into out, 0 if found, -1 if none
 int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out);

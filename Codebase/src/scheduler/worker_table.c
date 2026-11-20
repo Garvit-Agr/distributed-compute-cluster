@@ -73,15 +73,32 @@ int worker_register(int socket_fd,int cores,int ram_mb,int gpus)
     return id;
 }
 
-void worker_mark_disconnected(int worker_id)
-{
+// the worker's connection closed,returns 1 if its jobs must be rescued
+int worker_mark_disconnected(int worker_id){
+    int rescue=0;
+    int drained=0;
     pthread_mutex_lock(&table_lock);
-    struct worker_node *w = find_worker(worker_id);
-    if (w) {
-        w->state = WORKER_DEAD;
-        w->socket_fd = -1;
+    struct worker_node *w=find_worker(worker_id);
+    // already DEAD means the monitor has rescued its jobs
+    if(w!=NULL && w->state!=WORKER_DEAD){
+        if(w->state==WORKER_DRAINING && w->running_jobs_count==0){
+            drained=1;
+        }
+        else{
+            rescue=1;
+        }
+        w->state=WORKER_DEAD;
+        w->socket_fd=-1;
     }
     pthread_mutex_unlock(&table_lock);
+
+    if(drained==1){
+        log_line("SCHEDULER","Worker %d DRAINING -> left (drain complete,nothing to rescue)",worker_id);
+    }
+    if(rescue==1){
+        log_line("SCHEDULER","Worker %d -> DEAD (connection lost)",worker_id);
+    }
+    return rescue;
 }
 
 int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out)

@@ -257,7 +257,13 @@ void *handle_connection(void *arg){
 
     // a worker that left can't get jobs anymore
     if(worker_id!=0){
-        worker_mark_disconnected(worker_id);
+        int lost=worker_mark_disconnected(worker_id);
+        if(lost==1){
+            char text[100];
+            sprintf(text,"[Event] WARNING: Worker %d DEAD.\n",worker_id);
+            warn_worker_jobs(worker_id,text);
+            rescue_dead_worker_jobs(worker_id);
+        }
     }
     remove_client(fd);
     close(fd);
