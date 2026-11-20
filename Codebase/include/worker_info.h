@@ -73,8 +73,11 @@ void worker_set_draining(int worker_id);
 // the only way to send to a worker,one lock per worker so bytes never mix, -1 if unknown or DEAD
 int worker_send(int worker_id,uint32_t type,const void *payload,uint32_t len);
 
-// thread that checks for missed heartbeats every HEARTBEAT_INTERVAL_SEC
+// thread that checks for missed heartbeats every second
 void start_heartbeat_monitor(void);
+
+// sends an [Event] line to the owner of every job running on this worker (job_rescue.c)
+void warn_worker_jobs(int worker_id,const char *text);
 
 // puts the jobs of a dead worker back in the queue (job_rescue.c)
 void rescue_dead_worker_jobs(int worker_id);

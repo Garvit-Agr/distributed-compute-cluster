@@ -282,6 +282,7 @@ int main(int argc,char *argv[]){
     // a client leaving mid-send should not kill the scheduler
     signal(SIGPIPE,SIG_IGN);
     worker_table_init();
+    start_heartbeat_monitor();
 
     int listen_fd=open_listen_socket(tcp_port);
     if(listen_fd==-1){

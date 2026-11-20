@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include "worker_info.h"
 #include "protocol.h"
 
@@ -248,7 +249,61 @@ void worker_set_draining(int worker_id){
 
 // stubs,the real ones come in Milestone 2
 
+// once a second,marks workers SUSPECTED or DEAD when their heartbeats are late
+void *heartbeat_monitor(void *arg){
+    while(1){
+        sleep(1);
+        int suspected[MAX_WORKERS];
+        int dead[MAX_WORKERS];
+        int n_suspected=0;
+        int n_dead=0;
+        time_t now=time(NULL);
+
+        pthread_mutex_lock(&table_lock);
+        for(int i=0;i<MAX_WORKERS;i++){
+            struct worker_node *w=&cluster[i];
+            if(w->worker_id==0 || w->state==WORKER_DEAD){
+                continue;
+            }
+            // a heartbeat counts as missed once it is more than a second late
+            w->missed_heartbeats=(now-w->last_heartbeat-1)/HEARTBEAT_INTERVAL_SEC;
+            if(w->missed_heartbeats>=MAX_MISSED_HEARTBEATS){
+                w->state=WORKER_DEAD;
+                // closing the socket ends its connection,so if it comes back it registers again
+                shutdown(w->socket_fd,SHUT_RDWR);
+                dead[n_dead]=w->worker_id;
+                n_dead++;
+            }
+            else if(w->missed_heartbeats>=1 && w->state==WORKER_ALIVE){
+                w->state=WORKER_SUSPECTED;
+                suspected[n_suspected]=w->worker_id;
+                n_suspected++;
+            }
+        }
+        pthread_mutex_unlock(&table_lock);
+
+        // logs and events after unlocking,so clients never wait on the worker table
+        char text[100];
+        for(int i=0;i<n_suspected;i++){
+            log_line("SCHEDULER","Worker %d ALIVE -> SUSPECTED (missed heartbeat)",suspected[i]);
+            sprintf(text,"[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).\n",suspected[i]);
+            warn_worker_jobs(suspected[i],text);
+        }
+        for(int i=0;i<n_dead;i++){
+            log_line("SCHEDULER","Worker %d -> DEAD (%d missed heartbeats)",dead[i],MAX_MISSED_HEARTBEATS);
+            sprintf(text,"[Event] WARNING: Worker %d DEAD.\n",dead[i]);
+            warn_worker_jobs(dead[i],text);
+            rescue_dead_worker_jobs(dead[i]);
+        }
+    }
+    return arg;
+}
+
+// starts the heartbeat monitor in the background
 void start_heartbeat_monitor(void){
+    pthread_t thread;
+    pthread_create(&thread,NULL,heartbeat_monitor,NULL);
+    pthread_detach(thread);
 }
 
 int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
