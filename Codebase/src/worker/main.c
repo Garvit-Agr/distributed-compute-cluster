@@ -24,24 +24,23 @@ pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER;
 static int running_job_threads = 0;
 
 // called from process_exec.c right after fork / after waitpid
-void track_pid(pid_t pid)
-{
+void track_pid(pid_t pid){
     pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-        if (active_pids[i] == 0) {
-            active_pids[i] = pid;
+    for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+        if(active_pids[i]==0){
+            active_pids[i]=pid;
             break;
         }
     }
     pthread_mutex_unlock(&pid_lock);
 }
 
-void untrack_pid(pid_t pid)
-{
+void untrack_pid(pid_t pid){
     pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-        if (active_pids[i] == pid)
-            active_pids[i] = 0;
+    for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+        if(active_pids[i]==pid){
+            active_pids[i]=0;
+        }
     }
     pthread_mutex_unlock(&pid_lock);
 }
@@ -96,10 +95,9 @@ struct job_thread_arg {
     int sched_fd;
 };
 
-static void *job_thread(void *p)
-{
-    struct job_thread_arg *a = p;
-    execute_and_monitor_job(&a->job, a->bin_path, a->sched_fd);
+static void *job_thread(void *p){
+    struct job_thread_arg *a=p;
+    execute_and_monitor_job(&a->job,a->bin_path,a->sched_fd);
     free(a);
 
     pthread_mutex_lock(&pid_lock);
@@ -161,6 +159,53 @@ static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
         return;
     }
     pthread_detach(tid);
+}
+
+// heartbeat thread runs while this is 1, main sets it to 0 when the link drops
+static volatile int heartbeat_on=0;
+
+struct heartbeat_arg{
+    int sched_fd;
+    int cores;
+};
+
+// every 2s: cpu load, job count and each running job's numbers
+static void *heartbeat_thread(void *p){
+    struct heartbeat_arg *a=p;
+    struct heartbeat_payload hb;
+    while(heartbeat_on){
+        memset(&hb,0,sizeof(hb));
+        hb.worker_id=worker_id;
+        hb.cpu_load_pct=get_worker_cpu_load_pct(a->cores);
+        hb.n_jobs=collect_job_telemetry(hb.jobs,MAX_JOBS_PER_HEARTBEAT);
+        pthread_mutex_lock(&pid_lock);
+        hb.running_jobs=running_job_threads;
+        pthread_mutex_unlock(&pid_lock);
+
+        // send_packet holds its own lock for the whole packet, so job threads can't cut in
+        if(send_packet(a->sched_fd,MSG_HEARTBEAT,&hb,sizeof(hb))<0){
+            break;
+        }
+
+        // sleep in small steps so a stop request is seen quickly
+        for(int i=0;i<HEARTBEAT_INTERVAL_SEC*10 && heartbeat_on;i++){
+            usleep(100000);
+        }
+    }
+    return NULL;
+}
+
+// scheduler asked to kill a job, the job thread still sends the one final result
+static void handle_cancel(const void *payload,uint32_t len){
+    if(len<sizeof(struct cancel_payload)){
+        return;
+    }
+    const struct cancel_payload *c=payload;
+    if(cancel_running_job(c->job_id)==0){
+        log_line(worker_tag,"Job %d cancel received, sent SIGKILL.",c->job_id);
+    }else{
+        log_line(worker_tag,"Job %d cancel received, but it is not running here.",c->job_id);
+    }
 }
 
 int main(int argc, char *argv[])
@@ -239,38 +284,59 @@ int main(int argc, char *argv[])
                  worker_id, req_cores, req_ram, req_gpu);
         log_line(worker_tag, "Waiting for jobs...");
 
-        // inner loop: each MSG_JOB_ASSIGN gets its own thread, recv_packet < 0 means the link is gone
+        // start heartbeats for this connection
+        struct heartbeat_arg hb_arg={sched_fd,req_cores};
+        pthread_t hb_tid;
+        heartbeat_on=1;
+        int hb_started=pthread_create(&hb_tid,NULL,heartbeat_thread,&hb_arg)==0;
+        if(!hb_started){
+            heartbeat_on=0;
+            log_line(worker_tag,"Error: could not start the heartbeat thread");
+        }
+
+        // inner loop: jobs get their own thread, cancels kill a running job, recv_packet<0 means the link is gone
         struct msg_header hdr;
-        void *payload = NULL;
-        while (1) {
-            if (recv_packet(sched_fd, &hdr, &payload) < 0)
+        void *payload=NULL;
+        while(1){
+            if(recv_packet(sched_fd,&hdr,&payload)<0){
                 break;
-            if (hdr.type == MSG_JOB_ASSIGN)
-                handle_job_assign(sched_fd, payload, hdr.payload_len);
+            }
+            if(hdr.type==MSG_JOB_ASSIGN){
+                handle_job_assign(sched_fd,payload,hdr.payload_len);
+            }else if(hdr.type==MSG_CANCEL){
+                handle_cancel(payload,hdr.payload_len);
+            }
             free(payload);
-            payload = NULL;
+            payload=NULL;
+        }
+
+        // stop heartbeats first, so nothing writes to this socket after we close it
+        heartbeat_on=0;
+        if(hb_started){
+            pthread_join(hb_tid,NULL);
         }
 
         // purge: kill every running job before reconnecting
-        int killed = 0;
+        int killed=0;
         pthread_mutex_lock(&pid_lock);
-        for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-            if (active_pids[i] > 0) {
-                kill(active_pids[i], SIGKILL);
-                active_pids[i] = 0;
+        for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+            if(active_pids[i]>0){
+                kill(active_pids[i],SIGKILL);
+                active_pids[i]=0;
                 killed++;
             }
         }
         pthread_mutex_unlock(&pid_lock);
-        log_line(worker_tag, "Connection to scheduler lost, killed %d running job(s)", killed);
+        log_line(worker_tag,"Connection to scheduler lost, killed %d running job(s)",killed);
 
         // let the job threads finish before closing, so they never write to a reused fd
-        while (1) {
+        while(1){
             pthread_mutex_lock(&pid_lock);
-            int left = running_job_threads;
+            int left=running_job_threads;
             pthread_mutex_unlock(&pid_lock);
-            if (left == 0)
+            if(left==0){
                 break;
+            }
             usleep(100000);
         }
         close(sched_fd);
