@@ -3,6 +3,10 @@
 #include<string.h>
 #include<unistd.h>
 #include"worker_ops.h"
+#ifdef __APPLE__
+#include<libproc.h>
+#include<mach/mach_time.h>
+#endif
 
 // 1 minute load average as a 0-100 percent of all cores
 double get_worker_cpu_load_pct(int total_cores){
@@ -23,7 +27,7 @@ double get_worker_cpu_load_pct(int total_cores){
     return pct;
 }
 
-#ifdef __linux__
+#if defined(__linux__)
 // live ram (MB), page faults and cpu time (ms) of a running process, -1 if it is gone
 int get_process_telemetry(pid_t pid,uint64_t *rss_mb,uint64_t *page_faults,uint64_t *cpu_ms){
     char path[64];
@@ -76,6 +80,31 @@ int get_process_telemetry(pid_t pid,uint64_t *rss_mb,uint64_t *page_faults,uint6
     }
     if(cpu_ms!=NULL){
         *cpu_ms=ticks>0 ? ((uint64_t)(utime+stime)*1000)/ticks : 0;
+    }
+    return 0;
+}
+#elif defined(__APPLE__)
+// macOS has no /proc, ask the kernel with proc_pidinfo instead
+int get_process_telemetry(pid_t pid,uint64_t *rss_mb,uint64_t *page_faults,uint64_t *cpu_ms){
+    struct proc_taskinfo ti;
+    int n=proc_pidinfo(pid,PROC_PIDTASKINFO,0,&ti,(int)sizeof(ti));
+    if(n<(int)sizeof(ti)){
+        return -1;
+    }
+
+    // cpu times are mach ticks, timebase turns them into ns (1/1 on intel, 125/3 on apple silicon)
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t cpu_ns=(ti.pti_total_user+ti.pti_total_system)*tb.numer/tb.denom;
+
+    if(rss_mb!=NULL){
+        *rss_mb=ti.pti_resident_size/(1024ULL*1024ULL);
+    }
+    if(page_faults!=NULL){
+        *page_faults=(uint64_t)ti.pti_faults;
+    }
+    if(cpu_ms!=NULL){
+        *cpu_ms=cpu_ns/1000000ULL;
     }
     return 0;
 }
