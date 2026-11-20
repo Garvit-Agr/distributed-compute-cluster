@@ -153,6 +153,27 @@ void handle_log_chunk(void *payload,uint32_t len){
     pthread_mutex_unlock(&clients_lock);
 }
 
+// saves a worker's heartbeat and the live numbers of its running jobs
+void handle_heartbeat(int worker_id,void *payload,uint32_t len){
+    if(len<sizeof(struct heartbeat_payload)){
+        return;
+    }
+    struct heartbeat_payload *beat=payload;
+    worker_heartbeat(worker_id,beat->cpu_load_pct,beat->running_jobs);
+
+    for(int i=0;i<beat->n_jobs && i<MAX_JOBS_PER_HEARTBEAT;i++){
+        struct job_telemetry *t=&beat->jobs[i];
+        job_t *job=job_table_lookup(t->job_id);
+        // only trust numbers for jobs this worker is really running
+        if(job!=NULL && job->assigned_worker_id==worker_id){
+            job->cur_ram_mb=t->cur_ram_mb;
+            job->peak_ram_mb=t->peak_ram_mb;
+            job->page_faults=t->page_faults;
+            job->cpu_time_ms=t->cpu_time_ms;
+        }
+    }
+}
+
 // a job ended on a worker,saves how it ended and frees the worker's resources
 void handle_job_complete(void *payload,uint32_t len){
     if(len<sizeof(struct job_complete_payload)){
@@ -221,9 +242,9 @@ void *handle_connection(void *arg){
             handle_job_complete(payload,hdr.payload_len);
             run_scheduling_pass(scheduler_algo);
         }
-        else if(hdr.type==MSG_HEARTBEAT && hdr.payload_len>=sizeof(struct heartbeat_payload)){
-            struct heartbeat_payload *beat=payload;
-            worker_heartbeat(worker_id,beat->cpu_load_pct,beat->running_jobs);
+        else if(hdr.type==MSG_HEARTBEAT){
+            handle_heartbeat(worker_id,payload,hdr.payload_len);
+            run_scheduling_pass(scheduler_algo);
         }
         else if(hdr.type==MSG_DRAIN){
             worker_set_draining(worker_id);

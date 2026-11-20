@@ -204,17 +204,49 @@ int worker_send(int worker_id,uint32_t type,const void *payload,uint32_t len){
     return result;
 }
 
-// stubs,the real ones come in Milestone 2
+// saves a heartbeat,a SUSPECTED worker is ALIVE again,-1 if unknown or DEAD
 int worker_heartbeat(int worker_id,double cpu_load_pct,int running_jobs){
-    (void)worker_id;
-    (void)cpu_load_pct;
+    // running_jobs is not needed,the scheduler counts each worker's jobs itself
     (void)running_jobs;
-    return 0;
+    int result=-1;
+    int came_back=0;
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w=find_worker(worker_id);
+    if(w!=NULL && w->state!=WORKER_DEAD){
+        w->last_heartbeat=time(NULL);
+        w->missed_heartbeats=0;
+        w->cpu_load_pct=cpu_load_pct;
+        if(w->state==WORKER_SUSPECTED){
+            w->state=WORKER_ALIVE;
+            came_back=1;
+        }
+        result=0;
+    }
+    pthread_mutex_unlock(&table_lock);
+
+    if(came_back==1){
+        log_line("SCHEDULER","Worker %d SUSPECTED -> ALIVE",worker_id);
+    }
+    return result;
 }
 
+// a draining worker finishes its jobs but never gets new ones
 void worker_set_draining(int worker_id){
-    (void)worker_id;
+    const char *old="";
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w=find_worker(worker_id);
+    if(w!=NULL && (w->state==WORKER_ALIVE || w->state==WORKER_SUSPECTED)){
+        old=state_str(w->state);
+        w->state=WORKER_DRAINING;
+    }
+    pthread_mutex_unlock(&table_lock);
+
+    if(old[0]!='\0'){
+        log_line("SCHEDULER","Worker %d %s -> DRAINING",worker_id,old);
+    }
 }
+
+// stubs,the real ones come in Milestone 2
 
 void start_heartbeat_monitor(void){
 }
