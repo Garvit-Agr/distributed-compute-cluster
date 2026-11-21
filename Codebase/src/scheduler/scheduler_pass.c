@@ -73,10 +73,12 @@ void run_scheduling_pass(sched_algo_t algo){
     for(int i=0;i<count;i++){
         job_t *job=job_table_lookup(ids[i]);
         struct worker_node worker;
+        struct worker_node other;
 
-        // match: a worker with enough free cores,RAM and GPUs,then reserve them
-        int found=worker_find_match(job->req_cores,job->req_ram_mb,job->req_gpus,&worker);
-        if(found==0){
+        // match and choose: the least busy worker with room,then reserve its resources
+        int fits=worker_choose_best(job->req_cores,job->req_ram_mb,job->req_gpus,&worker,&other);
+        int found=-1;
+        if(fits>0){
             found=worker_allocate_resources(worker.worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
         }
 
@@ -87,10 +89,27 @@ void run_scheduling_pass(sched_algo_t algo){
             job_table_update_state(job->job_id,JOB_RUNNING);
             send_job_assign(job,worker.worker_id);
 
-            // tell the owner it started
-            char msg[100];
+            // log why this worker
+            unsigned int id=job->job_id;
             int w=worker.worker_id;
-            sprintf(msg,"[Event] Job %u RUNNING on Worker %d.\n",job->job_id,w);
+            if(fits==1){
+                log_line("SCHEDULER","Job %u -> Worker %d (only qualifying worker)",id,w);
+            }
+            else if(worker.cpu_load_pct<other.cpu_load_pct){
+                log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: CPU %.0f%% vs %.0f%%)",id,w,other.worker_id,worker.cpu_load_pct,other.cpu_load_pct);
+            }
+            else{
+                log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: %d vs %d running jobs)",id,w,other.worker_id,worker.running_jobs_count,other.running_jobs_count);
+            }
+
+            // tell the owner it started,a retried job also shows its attempt
+            char msg[100];
+            if(job->retry_count>0){
+                sprintf(msg,"[Event] Job %u (attempt %u) RUNNING on Worker %d.\n",id,job->retry_count+1,w);
+            }
+            else{
+                sprintf(msg,"[Event] Job %u RUNNING on Worker %d.\n",id,w);
+            }
             push_event(job->owner,msg);
         }
         else if(algo==ALGO_FIFO){

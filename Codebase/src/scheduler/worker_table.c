@@ -323,11 +323,41 @@ void start_heartbeat_monitor(void){
     pthread_detach(thread);
 }
 
-int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
-    (void)cores;
-    (void)ram_mb;
-    (void)gpus;
-    (void)best;
-    (void)runner_up;
+// 1 if worker a is less busy than b: lower CPU,or the same CPU and fewer jobs
+int less_busy(struct worker_node *a,struct worker_node *b){
+    if(a->cpu_load_pct<b->cpu_load_pct){
+        return 1;
+    }
+    if(a->cpu_load_pct==b->cpu_load_pct && a->running_jobs_count<b->running_jobs_count){
+        return 1;
+    }
     return 0;
+}
+
+// least busy ALIVE worker with room,runner_up is the next best,returns how many had room
+int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
+    int count=0;
+    pthread_mutex_lock(&table_lock);
+    for(int i=0;i<MAX_WORKERS;i++){
+        struct worker_node *w=&cluster[i];
+        if(w->worker_id==0 || w->state!=WORKER_ALIVE){
+            continue;
+        }
+        if(w->free_cores<cores || w->free_ram_mb<ram_mb || w->free_gpus<gpus){
+            continue;
+        }
+        count++;
+        if(count==1){
+            *best=*w;
+        }
+        else if(less_busy(w,best)==1){
+            *runner_up=*best;
+            *best=*w;
+        }
+        else if(count==2 || less_busy(w,runner_up)==1){
+            *runner_up=*w;
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+    return count;
 }
