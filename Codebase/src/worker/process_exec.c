@@ -72,6 +72,16 @@ pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_p
     }
 
     if(pid==0){
+        // own process group, so Ctrl+C on the worker (drain) doesn't kill the job
+        setpgid(0,0);
+
+        // the job never reads the worker> prompt's input
+        int null_fd=open("/dev/null",O_RDONLY);
+        if(null_fd>=0){
+            dup2(null_fd,STDIN_FILENO);
+            close(null_fd);
+        }
+
         if(apply_sandbox(job->job_id,job->ram_mb,job->time_sec)<0){
             _exit(1);
         }

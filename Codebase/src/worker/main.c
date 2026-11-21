@@ -164,6 +164,37 @@ static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
 // heartbeat thread runs while this is 1, main sets it to 0 when the link drops
 static volatile int heartbeat_on=0;
 
+// set by "drain" or Ctrl+C, drain_done once the last job has finished
+static volatile sig_atomic_t drain_requested=0;
+static volatile int drain_done=0;
+
+// Ctrl+C: only set the flag, the heartbeat thread does the real work
+static void on_sigint(int sig){
+    (void)sig;
+    drain_requested=1;
+}
+
+// worker> prompt, the only command is drain
+static void *stdin_thread(void *p){
+    (void)p;
+    char line[128];
+    while(1){
+        printf("worker> ");
+        fflush(stdout);
+        if(fgets(line,sizeof(line),stdin)==NULL){
+            return NULL;
+        }
+        line[strcspn(line,"\n")]='\0';
+        if(strcmp(line,"drain")==0){
+            drain_requested=1;
+            return NULL;
+        }
+        if(line[0]!='\0'){
+            printf("Unknown command. Available: drain\n");
+        }
+    }
+}
+
 struct heartbeat_arg{
     int sched_fd;
     int cores;
@@ -173,7 +204,17 @@ struct heartbeat_arg{
 static void *heartbeat_thread(void *p){
     struct heartbeat_arg *a=p;
     struct heartbeat_payload hb;
+    int drain_sent=0;
     while(heartbeat_on){
+        // drain asked: tell the scheduler once so it stops sending us jobs
+        if(drain_requested && !drain_sent){
+            log_line(worker_tag,"Draining initiated locally.");
+            if(send_packet(a->sched_fd,MSG_DRAIN,NULL,0)<0){
+                break;
+            }
+            drain_sent=1;
+        }
+
         memset(&hb,0,sizeof(hb));
         hb.worker_id=worker_id;
         hb.cpu_load_pct=get_worker_cpu_load_pct(a->cores);
@@ -187,8 +228,19 @@ static void *heartbeat_thread(void *p){
             break;
         }
 
-        // sleep in small steps so a stop request is seen quickly
+        // draining and no jobs left: done, shutdown wakes main out of recv
+        if(drain_sent && hb.running_jobs==0){
+            log_line(worker_tag,"Drain complete (0 active jobs). Exiting gracefully.");
+            drain_done=1;
+            shutdown(a->sched_fd,SHUT_RDWR);
+            break;
+        }
+
+        // sleep in small steps so a stop or a new drain request is seen quickly
         for(int i=0;i<HEARTBEAT_INTERVAL_SEC*10 && heartbeat_on;i++){
+            if(drain_requested && !drain_sent){
+                break;
+            }
             usleep(100000);
         }
     }
@@ -244,10 +296,29 @@ int main(int argc, char *argv[])
     log_line("WORKER", "Booting with %d cores, %dMB RAM, %d GPU", req_cores, req_ram, req_gpu);
 
     // sending on a dead socket must return an error, not kill the whole worker
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE,SIG_IGN);
+
+    // Ctrl+C starts a drain instead of killing the worker
+    struct sigaction sa;
+    memset(&sa,0,sizeof(sa));
+    sa.sa_handler=on_sigint;
+    sa.sa_flags=SA_RESTART;
+    sigaction(SIGINT,&sa,NULL);
+
+    // worker> prompt runs on its own so recv never blocks it
+    pthread_t in_tid;
+    if(pthread_create(&in_tid,NULL,stdin_thread,NULL)==0){
+        pthread_detach(in_tid);
+    }
 
     // outer loop: discover, connect, register, and start over whenever the connection drops
     while (1) {
+        // drain while not connected: no jobs are running, just leave
+        if(drain_requested){
+            log_line("WORKER","Drain complete (0 active jobs). Exiting gracefully.");
+            return 0;
+        }
+
         // try UDP discovery first, the command line address is only a fallback
         char sched_ip[64];
         int sched_port = 0;
@@ -314,6 +385,12 @@ int main(int argc, char *argv[])
         heartbeat_on=0;
         if(hb_started){
             pthread_join(hb_tid,NULL);
+        }
+
+        // drain finished: every job already reported, so just close and exit
+        if(drain_done){
+            close(sched_fd);
+            return 0;
         }
 
         // purge: kill every running job before reconnecting
