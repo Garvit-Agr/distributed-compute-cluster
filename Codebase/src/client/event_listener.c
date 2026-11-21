@@ -13,9 +13,6 @@
 
 volatile int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it, -1 after ctrl+c
 
-// job_state_t values in order, so the number in a status reply becomes a name
-static const char *state_name[]={"WAITING", "QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "LOST", "FAILED_PERMANENT"};
-
 // prints one packet the way the spec shows it, login acks print nothing
 static void show_packet(struct msg_header *hdr, void *payload) {
     if (hdr->type==MSG_JOB_SUBMIT_ACK && hdr->payload_len>=sizeof(struct submit_ack_payload)) {
@@ -26,17 +23,10 @@ static void show_packet(struct msg_header *hdr, void *payload) {
             printf("[Client] Job ID assigned: %d\n", p->job_id);
         }
     }
-    else if (hdr->type==MSG_STATUS_RESP && hdr->payload_len>=sizeof(struct status_resp_payload)) {
-        struct status_resp_payload *p=payload;
-        if (!p->found) printf("[Client] Job %d not found.\n", p->job_id);
-        else {
-            const char *sn=(unsigned)p->state<sizeof(state_name)/sizeof(state_name[0]) ? state_name[p->state] : "UNKNOWN";
-            printf("[Job %d] Status: %s\n", p->job_id, sn);
-            printf("[Job %d] User: %s\n", p->job_id, p->owner);
-            if (p->assigned_worker_id>0) printf("[Job %d] Assigned to: Worker %d\n", p->job_id, p->assigned_worker_id);
-            else printf("[Job %d] Assigned to: None\n", p->job_id);
-            if (p->state==JOB_COMPLETED || p->state==JOB_FAILED) printf("[Job %d] Exit code: %d\n", p->job_id, p->exit_code);
-        }
+    else if (hdr->type==MSG_STATUS_RESP && hdr->payload_len>=sizeof(struct status_resp_payload)) print_status_reply(payload);
+    else if (hdr->type==MSG_CANCEL_RESP && hdr->payload_len>=sizeof(struct cancel_resp_payload)) {
+        struct cancel_resp_payload *p=payload;
+        printf("[Client] %.*s\n", (int)sizeof(p->message), p->message); // the scheduler's own text, like "Job 9 does not exist"
     }
     else if (hdr->type==MSG_NODES_RESP || hdr->type==MSG_EVENT_PUSH) {
         if (payload) { // the scheduler's text already ends with a newline, add one only if it forgot
