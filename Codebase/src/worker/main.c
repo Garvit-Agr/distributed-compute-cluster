@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <errno.h>
 #include "common.h"
 #include "protocol.h"
 #include "worker_ops.h"
@@ -24,24 +25,23 @@ pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER;
 static int running_job_threads = 0;
 
 // called from process_exec.c right after fork / after waitpid
-void track_pid(pid_t pid)
-{
+void track_pid(pid_t pid){
     pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-        if (active_pids[i] == 0) {
-            active_pids[i] = pid;
+    for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+        if(active_pids[i]==0){
+            active_pids[i]=pid;
             break;
         }
     }
     pthread_mutex_unlock(&pid_lock);
 }
 
-void untrack_pid(pid_t pid)
-{
+void untrack_pid(pid_t pid){
     pthread_mutex_lock(&pid_lock);
-    for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-        if (active_pids[i] == pid)
-            active_pids[i] = 0;
+    for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+        if(active_pids[i]==pid){
+            active_pids[i]=0;
+        }
     }
     pthread_mutex_unlock(&pid_lock);
 }
@@ -96,10 +96,9 @@ struct job_thread_arg {
     int sched_fd;
 };
 
-static void *job_thread(void *p)
-{
-    struct job_thread_arg *a = p;
-    execute_and_monitor_job(&a->job, a->bin_path, a->sched_fd);
+static void *job_thread(void *p){
+    struct job_thread_arg *a=p;
+    execute_and_monitor_job(&a->job,a->bin_path,a->sched_fd);
     free(a);
 
     pthread_mutex_lock(&pid_lock);
@@ -108,40 +107,78 @@ static void *job_thread(void *p)
     return NULL;
 }
 
+// job never started: tell the scheduler why instead of leaving it RUNNING forever
+static void report_assign_failure(int sched_fd,int job_id,const char *why){
+    struct job_complete_payload done;
+    memset(&done,0,sizeof(done));
+    done.job_id=job_id;
+    done.exit_code=-1;
+    snprintf(done.reason,sizeof(done.reason),"Worker could not start the job (%s)",why);
+    log_line("ERROR","Job %d Failed. Diagnosis: %s",job_id,done.reason);
+    send_packet(sched_fd,MSG_JOB_COMPLETE,&done,sizeof(done));
+}
+
+// writes all len bytes, -1 on any error
+static int write_all(int fd,const char *buf,uint32_t len){
+    uint32_t done=0;
+    while(done<len){
+        ssize_t n=write(fd,buf+done,len-done);
+        if(n<0 && errno==EINTR){
+            continue;
+        }
+        if(n<=0){
+            return -1;
+        }
+        done+=n;
+    }
+    return 0;
+}
+
 // save the binary into the job folder (unless it's a PATH command) and start a job thread
-static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
-{
-    if (len < sizeof(struct job_assign_payload))
+static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
+    if(len<sizeof(struct job_assign_payload)){
         return;
+    }
+    const struct job_assign_payload *head=(const struct job_assign_payload *)payload;
 
-    struct job_thread_arg *a = malloc(sizeof(*a));
-    if (a == NULL)
+    struct job_thread_arg *a=malloc(sizeof(*a));
+    if(a==NULL){
+        report_assign_failure(sched_fd,head->job_id,"out of memory");
         return;
-    memcpy(&a->job, payload, sizeof(a->job));
-    a->job.binary_name[sizeof(a->job.binary_name) - 1] = '\0';
-    a->sched_fd = sched_fd;
+    }
+    memcpy(&a->job,payload,sizeof(a->job));
+    a->job.binary_name[sizeof(a->job.binary_name)-1]='\0';
+    a->sched_fd=sched_fd;
 
-    if (a->job.is_path_cmd) {
+    if(a->job.is_path_cmd){
         // bare command like ls, execvp finds it in PATH
-        snprintf(a->bin_path, sizeof(a->bin_path), "%s", a->job.binary_name);
-    } else {
+        snprintf(a->bin_path,sizeof(a->bin_path),"%s",a->job.binary_name);
+    }else{
         // binary bytes follow the struct, write them as /tmp/osn_job_<id>/<name> with 0755
-        if (len - sizeof(a->job) < a->job.binary_size) {
+        if(len-sizeof(a->job)<a->job.binary_size){
+            report_assign_failure(sched_fd,a->job.job_id,"binary arrived incomplete");
             free(a);
             return;
         }
         char dir_path[256];
-        snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", a->job.job_id);
-        mkdir(dir_path, 0777);
+        snprintf(dir_path,sizeof(dir_path),"/tmp/osn_job_%d",a->job.job_id);
+        mkdir(dir_path,0777);
 
-        const char *name = strrchr(a->job.binary_name, '/');
-        name = name ? name + 1 : a->job.binary_name;
-        snprintf(a->bin_path, sizeof(a->bin_path), "%s/%s", dir_path, name);
+        const char *name=strrchr(a->job.binary_name,'/');
+        name=name ? name+1 : a->job.binary_name;
+        snprintf(a->bin_path,sizeof(a->bin_path),"%s/%s",dir_path,name);
 
-        int fd = open(a->bin_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-        if (fd < 0 || write(fd, payload + sizeof(a->job), a->job.binary_size) != (ssize_t)a->job.binary_size) {
-            if (fd >= 0)
+        // an old copy may still be running (rescued job, same machine), unlink so we write a fresh file
+        unlink(a->bin_path);
+
+        int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC,0755);
+        if(fd<0 || write_all(fd,payload+sizeof(a->job),a->job.binary_size)<0){
+            char why[96];
+            snprintf(why,sizeof(why),"could not save the binary: %s",strerror(errno));
+            if(fd>=0){
                 close(fd);
+            }
+            report_assign_failure(sched_fd,a->job.job_id,why);
             free(a);
             return;
         }
@@ -153,14 +190,114 @@ static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
     pthread_mutex_unlock(&pid_lock);
 
     pthread_t tid;
-    if (pthread_create(&tid, NULL, job_thread, a) != 0) {
+    if(pthread_create(&tid,NULL,job_thread,a)!=0){
         pthread_mutex_lock(&pid_lock);
         running_job_threads--;
         pthread_mutex_unlock(&pid_lock);
+        report_assign_failure(sched_fd,a->job.job_id,"could not start a job thread");
         free(a);
         return;
     }
     pthread_detach(tid);
+}
+
+// heartbeat thread runs while this is 1, main sets it to 0 when the link drops
+static volatile int heartbeat_on=0;
+
+// set by "drain" or Ctrl+C, drain_done once the last job has finished
+static volatile sig_atomic_t drain_requested=0;
+static volatile int drain_done=0;
+
+// Ctrl+C: only set the flag, the heartbeat thread does the real work
+static void on_sigint(int sig){
+    (void)sig;
+    drain_requested=1;
+}
+
+// worker> prompt, the only command is drain
+static void *stdin_thread(void *p){
+    (void)p;
+    char line[128];
+    while(1){
+        printf("worker> ");
+        fflush(stdout);
+        if(fgets(line,sizeof(line),stdin)==NULL){
+            return NULL;
+        }
+        line[strcspn(line,"\n")]='\0';
+        if(strcmp(line,"drain")==0){
+            drain_requested=1;
+            return NULL;
+        }
+        if(line[0]!='\0'){
+            printf("Unknown command. Available: drain\n");
+        }
+    }
+}
+
+struct heartbeat_arg{
+    int sched_fd;
+    int cores;
+};
+
+// every 2s: cpu load, job count and each running job's numbers
+static void *heartbeat_thread(void *p){
+    struct heartbeat_arg *a=p;
+    struct heartbeat_payload hb;
+    int drain_sent=0;
+    while(heartbeat_on){
+        // drain asked: tell the scheduler once so it stops sending us jobs
+        if(drain_requested && !drain_sent){
+            log_line(worker_tag,"Draining initiated locally.");
+            if(send_packet(a->sched_fd,MSG_DRAIN,NULL,0)<0){
+                break;
+            }
+            drain_sent=1;
+        }
+
+        memset(&hb,0,sizeof(hb));
+        hb.worker_id=worker_id;
+        hb.cpu_load_pct=get_worker_cpu_load_pct(a->cores);
+        hb.n_jobs=collect_job_telemetry(hb.jobs,MAX_JOBS_PER_HEARTBEAT);
+        pthread_mutex_lock(&pid_lock);
+        hb.running_jobs=running_job_threads;
+        pthread_mutex_unlock(&pid_lock);
+
+        // send_packet holds its own lock for the whole packet, so job threads can't cut in
+        if(send_packet(a->sched_fd,MSG_HEARTBEAT,&hb,sizeof(hb))<0){
+            break;
+        }
+
+        // draining and no jobs left: done, shutdown wakes main out of recv
+        if(drain_sent && hb.running_jobs==0){
+            log_line(worker_tag,"Drain complete (0 active jobs). Exiting gracefully.");
+            drain_done=1;
+            shutdown(a->sched_fd,SHUT_RDWR);
+            break;
+        }
+
+        // sleep in small steps so a stop or a new drain request is seen quickly
+        for(int i=0;i<HEARTBEAT_INTERVAL_SEC*10 && heartbeat_on;i++){
+            if(drain_requested && !drain_sent){
+                break;
+            }
+            usleep(100000);
+        }
+    }
+    return NULL;
+}
+
+// scheduler asked to kill a job, the job thread still sends the one final result
+static void handle_cancel(const void *payload,uint32_t len){
+    if(len<sizeof(struct cancel_payload)){
+        return;
+    }
+    const struct cancel_payload *c=payload;
+    if(cancel_running_job(c->job_id)==0){
+        log_line(worker_tag,"Job %d cancel received, sent SIGKILL.",c->job_id);
+    }else{
+        log_line(worker_tag,"Job %d cancel received, but it is not running here.",c->job_id);
+    }
 }
 
 int main(int argc, char *argv[])
@@ -199,10 +336,29 @@ int main(int argc, char *argv[])
     log_line("WORKER", "Booting with %d cores, %dMB RAM, %d GPU", req_cores, req_ram, req_gpu);
 
     // sending on a dead socket must return an error, not kill the whole worker
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE,SIG_IGN);
+
+    // Ctrl+C starts a drain instead of killing the worker
+    struct sigaction sa;
+    memset(&sa,0,sizeof(sa));
+    sa.sa_handler=on_sigint;
+    sa.sa_flags=SA_RESTART;
+    sigaction(SIGINT,&sa,NULL);
+
+    // worker> prompt runs on its own so recv never blocks it
+    pthread_t in_tid;
+    if(pthread_create(&in_tid,NULL,stdin_thread,NULL)==0){
+        pthread_detach(in_tid);
+    }
 
     // outer loop: discover, connect, register, and start over whenever the connection drops
     while (1) {
+        // drain while not connected: no jobs are running, just leave
+        if(drain_requested){
+            log_line("WORKER","Drain complete (0 active jobs). Exiting gracefully.");
+            return 0;
+        }
+
         // try UDP discovery first, the command line address is only a fallback
         char sched_ip[64];
         int sched_port = 0;
@@ -239,38 +395,65 @@ int main(int argc, char *argv[])
                  worker_id, req_cores, req_ram, req_gpu);
         log_line(worker_tag, "Waiting for jobs...");
 
-        // inner loop: each MSG_JOB_ASSIGN gets its own thread, recv_packet < 0 means the link is gone
+        // start heartbeats for this connection
+        struct heartbeat_arg hb_arg={sched_fd,req_cores};
+        pthread_t hb_tid;
+        heartbeat_on=1;
+        int hb_started=pthread_create(&hb_tid,NULL,heartbeat_thread,&hb_arg)==0;
+        if(!hb_started){
+            heartbeat_on=0;
+            log_line(worker_tag,"Error: could not start the heartbeat thread");
+        }
+
+        // inner loop: jobs get their own thread, cancels kill a running job, recv_packet<0 means the link is gone
         struct msg_header hdr;
-        void *payload = NULL;
-        while (1) {
-            if (recv_packet(sched_fd, &hdr, &payload) < 0)
+        void *payload=NULL;
+        while(1){
+            if(recv_packet(sched_fd,&hdr,&payload)<0){
                 break;
-            if (hdr.type == MSG_JOB_ASSIGN)
-                handle_job_assign(sched_fd, payload, hdr.payload_len);
+            }
+            if(hdr.type==MSG_JOB_ASSIGN){
+                handle_job_assign(sched_fd,payload,hdr.payload_len);
+            }else if(hdr.type==MSG_CANCEL){
+                handle_cancel(payload,hdr.payload_len);
+            }
             free(payload);
-            payload = NULL;
+            payload=NULL;
+        }
+
+        // stop heartbeats first, so nothing writes to this socket after we close it
+        heartbeat_on=0;
+        if(hb_started){
+            pthread_join(hb_tid,NULL);
+        }
+
+        // drain finished: every job already reported, so just close and exit
+        if(drain_done){
+            close(sched_fd);
+            return 0;
         }
 
         // purge: kill every running job before reconnecting
-        int killed = 0;
+        int killed=0;
         pthread_mutex_lock(&pid_lock);
-        for (int i = 0; i < MAX_ACTIVE_JOBS; i++) {
-            if (active_pids[i] > 0) {
-                kill(active_pids[i], SIGKILL);
-                active_pids[i] = 0;
+        for(int i=0;i<MAX_ACTIVE_JOBS;i++){
+            if(active_pids[i]>0){
+                kill(active_pids[i],SIGKILL);
+                active_pids[i]=0;
                 killed++;
             }
         }
         pthread_mutex_unlock(&pid_lock);
-        log_line(worker_tag, "Connection to scheduler lost, killed %d running job(s)", killed);
+        log_line(worker_tag,"Connection to scheduler lost, killed %d running job(s)",killed);
 
         // let the job threads finish before closing, so they never write to a reused fd
-        while (1) {
+        while(1){
             pthread_mutex_lock(&pid_lock);
-            int left = running_job_threads;
+            int left=running_job_threads;
             pthread_mutex_unlock(&pid_lock);
-            if (left == 0)
+            if(left==0){
                 break;
+            }
             usleep(100000);
         }
         close(sched_fd);

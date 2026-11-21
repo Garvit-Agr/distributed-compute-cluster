@@ -68,11 +68,17 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
         return -1;
 
     // 4. memory limit, MB -> bytes
-    long ram_bytes = (long)req_ram_mb * 1024 * 1024;
-    rl.rlim_cur = ram_bytes;
-    rl.rlim_max = ram_bytes;
-    if (setrlimit(RLIMIT_AS, &rl) < 0)
+    // macOS can't run programs under RLIMIT_AS, there the RSS check in process_exec.c enforces ram
+#ifndef __APPLE__
+    long ram_bytes=(long)req_ram_mb*1024*1024;
+    rl.rlim_cur=ram_bytes;
+    rl.rlim_max=ram_bytes;
+    if(setrlimit(RLIMIT_AS,&rl)<0){
         return -1;
+    }
+#else
+    (void)req_ram_mb;
+#endif
 
     // 5. fork bomb guard
     rl.rlim_cur = 64;
