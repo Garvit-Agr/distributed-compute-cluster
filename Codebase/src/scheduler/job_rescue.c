@@ -10,7 +10,7 @@ void warn_worker_jobs(int worker_id,const char *text){
     unsigned int id=1;
     job_t *job=job_table_lookup(id);
     while(job!=NULL){
-        if(job->state==JOB_RUNNING && job->assigned_worker_id==worker_id){
+        if(job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id){
             push_event(job->owner,text);
         }
         id++;
@@ -54,7 +54,7 @@ void rescue_dead_worker_jobs(int worker_id){
     unsigned int id=1;
     job_t *job=job_table_lookup(id);
     while(job!=NULL){
-        if(job->state==JOB_RUNNING && job->assigned_worker_id==worker_id){
+        if(job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id){
             rescue_job(job);
         }
         id++;

@@ -165,7 +165,7 @@ void handle_heartbeat(int worker_id,void *payload,uint32_t len){
         struct job_telemetry *t=&beat->jobs[i];
         job_t *job=job_table_lookup(t->job_id);
         // only trust numbers for jobs this worker is really running
-        if(job!=NULL && job->assigned_worker_id==worker_id){
+        if(job!=NULL && (int)job->assigned_worker_id==worker_id){
             job->cur_ram_mb=t->cur_ram_mb;
             job->peak_ram_mb=t->peak_ram_mb;
             job->page_faults=t->page_faults;
@@ -182,7 +182,7 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     struct job_complete_payload *done=payload;
     job_t *job=job_table_lookup(done->job_id);
     // a late reply from a worker that lost this job (it was declared DEAD) is ignored
-    if(job==NULL || job->state!=JOB_RUNNING || job->assigned_worker_id!=worker_id){
+    if(job==NULL || job->state!=JOB_RUNNING || (int)job->assigned_worker_id!=worker_id){
         return;
     }
 
