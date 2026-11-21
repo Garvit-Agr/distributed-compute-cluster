@@ -2,6 +2,15 @@
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
+#include "worker_info.h"
+
+// from queue.c
+extern job_t **job_table;
+extern unsigned int job_count;
+extern pthread_mutex_t job_table_lock;
+
+// from scheduler_pass.c,held while a pass hands out jobs
+extern pthread_mutex_t pass_lock;
 
 // logs reply,is_eof followed by the output bytes
 struct logs_reply {
@@ -22,7 +31,7 @@ pthread_mutex_t clients_lock=PTHREAD_MUTEX_INITIALIZER;
 
 // sends output to clients following this job,caller holds clients_lock
 void send_to_followers(int job_id,const char *data,int len,int is_eof){
-    struct logs_reply reply;
+    static struct logs_reply reply; // 64 KB,static so it's not on the thread's stack,clients_lock keeps it to one thread at a time
     reply.head.is_eof=is_eof;
     memcpy(reply.data,data,len);
     for(int i=0;i<client_count;i++){
@@ -80,7 +89,7 @@ void find_username(int fd,char *out){
     pthread_mutex_unlock(&clients_lock);
 }
 
-// sends the job's state,worker and exit code,found is 0 if there is no such job
+// sends the job's state,worker,exit code and live numbers,found is 0 if there is no such job
 void handle_status(int fd,void *payload,uint32_t len){
     if(len<sizeof(struct status_req_payload)){
         return;
@@ -89,14 +98,25 @@ void handle_status(int fd,void *payload,uint32_t len){
 
     struct status_resp_payload resp={0};
     resp.job_id=req->job_id;
-    job_t *job=job_table_lookup(req->job_id);
-    if(job!=NULL){
+
+    // copy under the lock,heartbeats update the live numbers from another thread
+    pthread_mutex_lock(&job_table_lock);
+    if(req->job_id >= 1 && (unsigned int)req->job_id <= job_count){
+        job_t *job=job_table[req->job_id-1];
         resp.found=1;
         resp.state=job->state;
         resp.assigned_worker_id=job->assigned_worker_id;
         resp.exit_code=job->exit_code;
         strcpy(resp.owner,job->owner);
+        resp.retry_count=job->retry_count;
+        resp.ram_limit_mb=job->req_ram_mb;
+        resp.cur_ram_mb=job->cur_ram_mb;
+        resp.peak_ram_mb=job->peak_ram_mb;
+        resp.page_faults=job->page_faults;
+        resp.cpu_time_ms=job->cpu_time_ms;
+        strcpy(resp.fail_reason,job->fail_reason);
     }
+    pthread_mutex_unlock(&job_table_lock);
     send_packet(fd,MSG_STATUS_RESP,&resp,sizeof(resp));
 }
 
@@ -107,12 +127,15 @@ void handle_logs(int fd,void *payload,uint32_t len){
     }
     struct logs_req_payload *req=payload;
 
-    struct logs_reply reply;
+    static struct logs_reply reply; // 64 KB,static so it's not on the thread's stack,only used under clients_lock
     reply.head.is_eof=1;
     pthread_mutex_lock(&clients_lock);
     job_t *job=job_table_lookup(req->job_id);
-    // -f on a job that hasn't ended,this client keeps getting its output
-    if(req->follow==1 && job!=NULL && (job->state==JOB_QUEUED || job->state==JOB_RUNNING)){
+    pthread_mutex_lock(&job_table_lock); // other threads change the state,read it under the lock
+    int ended=job==NULL || job->state==JOB_COMPLETED || job->state==JOB_FAILED || job->state==JOB_CANCELLED || job->state==JOB_FAILED_PERMANENT;
+    pthread_mutex_unlock(&job_table_lock);
+    // -f on a job that hasn't ended (waiting,queued,running or lost on its way back),this client keeps getting its output
+    if(req->follow==1 && !ended){
         reply.head.is_eof=0;
         for(int i=0;i<client_count;i++){
             if(clients[i].fd==fd){
@@ -136,11 +159,72 @@ void push_event(const char *username,const char *text){
     pthread_mutex_unlock(&clients_lock);
 }
 
-// stub,the real cancel comes in Milestone 2
+// cancel <id>: a queued job is cancelled right away,a running one gets a kill sent to its worker
 void handle_cancel(int fd,void *payload,uint32_t len){
-    (void)payload;
-    (void)len;
+    if(len<sizeof(struct cancel_payload)) return;
+    
+    struct cancel_payload *req=payload;
+    int id=req->job_id;
+    char user[32];
+    find_username(fd,user);
+
     struct cancel_resp_payload resp={0};
-    strcpy(resp.message,"cancel is not ready yet");
+    char owner[32];
+    char event[200];
+
+    // no pass can be halfway through starting this job while we hold this
+    pthread_mutex_lock(&pass_lock);
+    pthread_mutex_lock(&job_table_lock);
+    job_t *job=NULL;
+    if(id >= 1 && (unsigned int)id <= job_count) job=job_table[id-1];
+
+    if(job==NULL){
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+        snprintf(resp.message,sizeof(resp.message),"Job %d does not exist",id);
+    }
+    else if(job->state==JOB_QUEUED || job->state==JOB_WAITING){
+        const char *from=job->state==JOB_QUEUED ? "QUEUED" : "WAITING";
+        queue_remove(id); // -1 just means it wasn't in the queue,a waiting job isn't
+        job->state=JOB_CANCELLED;
+        strcpy(job->cancelled_by,user);
+        strcpy(owner,job->owner);
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+
+        log_line("SCHEDULER","Job %d %s -> CANCELLED (requested by %s)",id,from,user);
+        snprintf(event,sizeof(event),"[Event] Job %d %s -> CANCELLED (requested by %s).\n",id,from,user);
+        push_event(owner,event);
+        resp.ok=1;
+        snprintf(resp.message,sizeof(resp.message),"Job %d cancelled",id);
+    }
+    else if((job->state==JOB_RUNNING || job->state==JOB_LOST) && job->cancel_requested==0){
+        // the worker kills it,the job turns CANCELLED and frees its resources when MSG_JOB_COMPLETE comes back
+        job->cancel_requested=1;
+        strcpy(job->cancelled_by,user);
+        int worker_id=job->assigned_worker_id;
+        pthread_mutex_unlock(&job_table_lock);
+
+        struct cancel_payload kill={0};
+        kill.job_id=id;
+        int sent=worker_send(worker_id,MSG_CANCEL,&kill,sizeof(kill)); // -1 if that worker is gone,its rescue sees cancel_requested instead
+        pthread_mutex_unlock(&pass_lock);
+
+        if(sent<0) log_line("SCHEDULER","Job %d cancel requested by %s,worker %d unreachable",id,user,worker_id);
+        else log_line("SCHEDULER","Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",id,user);
+
+        resp.ok=1;
+        snprintf(resp.message,sizeof(resp.message),"Cancel sent for job %d",id);
+    }
+    else if(job->state==JOB_RUNNING || job->state==JOB_LOST){
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+        snprintf(resp.message,sizeof(resp.message),"Job %d is already being cancelled",id);
+    }
+    else{
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+        snprintf(resp.message,sizeof(resp.message),"Job %d already finished",id);
+    }
     send_packet(fd,MSG_CANCEL_RESP,&resp,sizeof(resp));
 }
