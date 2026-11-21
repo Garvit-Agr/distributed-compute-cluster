@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <errno.h>
 #include "common.h"
 #include "protocol.h"
 #include "worker_ops.h"
@@ -106,40 +107,78 @@ static void *job_thread(void *p){
     return NULL;
 }
 
+// job never started: tell the scheduler why instead of leaving it RUNNING forever
+static void report_assign_failure(int sched_fd,int job_id,const char *why){
+    struct job_complete_payload done;
+    memset(&done,0,sizeof(done));
+    done.job_id=job_id;
+    done.exit_code=-1;
+    snprintf(done.reason,sizeof(done.reason),"Worker could not start the job (%s)",why);
+    log_line("ERROR","Job %d Failed. Diagnosis: %s",job_id,done.reason);
+    send_packet(sched_fd,MSG_JOB_COMPLETE,&done,sizeof(done));
+}
+
+// writes all len bytes, -1 on any error
+static int write_all(int fd,const char *buf,uint32_t len){
+    uint32_t done=0;
+    while(done<len){
+        ssize_t n=write(fd,buf+done,len-done);
+        if(n<0 && errno==EINTR){
+            continue;
+        }
+        if(n<=0){
+            return -1;
+        }
+        done+=n;
+    }
+    return 0;
+}
+
 // save the binary into the job folder (unless it's a PATH command) and start a job thread
-static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
-{
-    if (len < sizeof(struct job_assign_payload))
+static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
+    if(len<sizeof(struct job_assign_payload)){
         return;
+    }
+    const struct job_assign_payload *head=(const struct job_assign_payload *)payload;
 
-    struct job_thread_arg *a = malloc(sizeof(*a));
-    if (a == NULL)
+    struct job_thread_arg *a=malloc(sizeof(*a));
+    if(a==NULL){
+        report_assign_failure(sched_fd,head->job_id,"out of memory");
         return;
-    memcpy(&a->job, payload, sizeof(a->job));
-    a->job.binary_name[sizeof(a->job.binary_name) - 1] = '\0';
-    a->sched_fd = sched_fd;
+    }
+    memcpy(&a->job,payload,sizeof(a->job));
+    a->job.binary_name[sizeof(a->job.binary_name)-1]='\0';
+    a->sched_fd=sched_fd;
 
-    if (a->job.is_path_cmd) {
+    if(a->job.is_path_cmd){
         // bare command like ls, execvp finds it in PATH
-        snprintf(a->bin_path, sizeof(a->bin_path), "%s", a->job.binary_name);
-    } else {
+        snprintf(a->bin_path,sizeof(a->bin_path),"%s",a->job.binary_name);
+    }else{
         // binary bytes follow the struct, write them as /tmp/osn_job_<id>/<name> with 0755
-        if (len - sizeof(a->job) < a->job.binary_size) {
+        if(len-sizeof(a->job)<a->job.binary_size){
+            report_assign_failure(sched_fd,a->job.job_id,"binary arrived incomplete");
             free(a);
             return;
         }
         char dir_path[256];
-        snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", a->job.job_id);
-        mkdir(dir_path, 0777);
+        snprintf(dir_path,sizeof(dir_path),"/tmp/osn_job_%d",a->job.job_id);
+        mkdir(dir_path,0777);
 
-        const char *name = strrchr(a->job.binary_name, '/');
-        name = name ? name + 1 : a->job.binary_name;
-        snprintf(a->bin_path, sizeof(a->bin_path), "%s/%s", dir_path, name);
+        const char *name=strrchr(a->job.binary_name,'/');
+        name=name ? name+1 : a->job.binary_name;
+        snprintf(a->bin_path,sizeof(a->bin_path),"%s/%s",dir_path,name);
 
-        int fd = open(a->bin_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-        if (fd < 0 || write(fd, payload + sizeof(a->job), a->job.binary_size) != (ssize_t)a->job.binary_size) {
-            if (fd >= 0)
+        // an old copy may still be running (rescued job, same machine), unlink so we write a fresh file
+        unlink(a->bin_path);
+
+        int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC,0755);
+        if(fd<0 || write_all(fd,payload+sizeof(a->job),a->job.binary_size)<0){
+            char why[96];
+            snprintf(why,sizeof(why),"could not save the binary: %s",strerror(errno));
+            if(fd>=0){
                 close(fd);
+            }
+            report_assign_failure(sched_fd,a->job.job_id,why);
             free(a);
             return;
         }
@@ -151,10 +190,11 @@ static void handle_job_assign(int sched_fd, const char *payload, uint32_t len)
     pthread_mutex_unlock(&pid_lock);
 
     pthread_t tid;
-    if (pthread_create(&tid, NULL, job_thread, a) != 0) {
+    if(pthread_create(&tid,NULL,job_thread,a)!=0){
         pthread_mutex_lock(&pid_lock);
         running_job_threads--;
         pthread_mutex_unlock(&pid_lock);
+        report_assign_failure(sched_fd,a->job.job_id,"could not start a job thread");
         free(a);
         return;
     }
