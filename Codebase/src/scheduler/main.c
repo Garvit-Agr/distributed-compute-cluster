@@ -153,30 +153,74 @@ void handle_log_chunk(void *payload,uint32_t len){
     pthread_mutex_unlock(&clients_lock);
 }
 
+// saves a worker's heartbeat and the live numbers of its running jobs
+void handle_heartbeat(int worker_id,void *payload,uint32_t len){
+    if(len<sizeof(struct heartbeat_payload)){
+        return;
+    }
+    struct heartbeat_payload *beat=payload;
+    worker_heartbeat(worker_id,beat->cpu_load_pct,beat->running_jobs);
+
+    for(int i=0;i<beat->n_jobs && i<MAX_JOBS_PER_HEARTBEAT;i++){
+        struct job_telemetry *t=&beat->jobs[i];
+        job_t *job=job_table_lookup(t->job_id);
+        // only trust numbers for jobs this worker is really running
+        if(job!=NULL && (int)job->assigned_worker_id==worker_id){
+            job->cur_ram_mb=t->cur_ram_mb;
+            job->peak_ram_mb=t->peak_ram_mb;
+            job->page_faults=t->page_faults;
+            job->cpu_time_ms=t->cpu_time_ms;
+        }
+    }
+}
+
 // a job ended on a worker,saves how it ended and frees the worker's resources
-void handle_job_complete(void *payload,uint32_t len){
+void handle_job_complete(int worker_id,void *payload,uint32_t len){
     if(len<sizeof(struct job_complete_payload)){
         return;
     }
     struct job_complete_payload *done=payload;
     job_t *job=job_table_lookup(done->job_id);
-    if(job==NULL){
+    // a late reply from a worker that lost this job (it was declared DEAD) is ignored
+    if(job==NULL || job->state!=JOB_RUNNING || (int)job->assigned_worker_id!=worker_id){
         return;
     }
 
-    // it worked only if it exited with 0,wasn't killed and didn't time out
-    char *result="COMPLETED";
-    job_state_t state=JOB_COMPLETED;
-    if(done->exit_code!=0 || done->term_signal!=0 || done->timed_out!=0){
-        result="FAILED";
-        state=JOB_FAILED;
-    }
+    // final numbers and the worker's diagnosis
     job->exit_code=done->exit_code;
-    job_table_update_state(done->job_id,state);
+    job->peak_ram_mb=done->peak_ram_mb;
+    job->page_faults=done->page_faults;
+    job->cpu_time_ms=done->cpu_time_ms;
+    strncpy(job->fail_reason,done->reason,127);
+    job->fail_reason[127]='\0';
+    if(job->fail_reason[0]=='\0'){
+        sprintf(job->fail_reason,"Exited with code %d",done->exit_code);
+    }
 
-    char text[128];
-    sprintf(text,"[Event] Job %d %s (exit code %d)\n",done->job_id,result,done->exit_code);
-    worker_release_resources(job->assigned_worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+    // the resources go back exactly once,here
+    worker_release_resources(worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+
+    char text[256];
+    unsigned int id=job->job_id;
+    if(job->cancel_requested==1 || done->was_cancelled==1){
+        if(job->cancelled_by[0]=='\0'){
+            strcpy(job->cancelled_by,job->owner);
+        }
+        job_table_update_state(id,JOB_CANCELLED);
+        log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
+        sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
+    }
+    else if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
+        job->fail_reason[0]='\0';
+        job_table_update_state(id,JOB_COMPLETED);
+        log_line("SCHEDULER","Job %u RUNNING -> COMPLETED",id);
+        sprintf(text,"[Event] Job %u COMPLETED (exit code 0)\n",id);
+    }
+    else{
+        job_table_update_state(id,JOB_FAILED);
+        log_line("SCHEDULER","Job %u RUNNING -> FAILED (%s)",id,job->fail_reason);
+        sprintf(text,"[Event] Job %u FAILED. Reason: %s\n",id,job->fail_reason);
+    }
     push_event(job->owner,text);
 
     // tell logs -f clients the output is over
@@ -218,12 +262,12 @@ void *handle_connection(void *arg){
             handle_log_chunk(payload,hdr.payload_len);
         }
         else if(hdr.type==MSG_JOB_COMPLETE){
-            handle_job_complete(payload,hdr.payload_len);
+            handle_job_complete(worker_id,payload,hdr.payload_len);
             run_scheduling_pass(scheduler_algo);
         }
-        else if(hdr.type==MSG_HEARTBEAT && hdr.payload_len>=sizeof(struct heartbeat_payload)){
-            struct heartbeat_payload *beat=payload;
-            worker_heartbeat(worker_id,beat->cpu_load_pct,beat->running_jobs);
+        else if(hdr.type==MSG_HEARTBEAT){
+            handle_heartbeat(worker_id,payload,hdr.payload_len);
+            run_scheduling_pass(scheduler_algo);
         }
         else if(hdr.type==MSG_DRAIN){
             worker_set_draining(worker_id);
@@ -236,7 +280,13 @@ void *handle_connection(void *arg){
 
     // a worker that left can't get jobs anymore
     if(worker_id!=0){
-        worker_mark_disconnected(worker_id);
+        int lost=worker_mark_disconnected(worker_id);
+        if(lost==1){
+            char text[100];
+            sprintf(text,"[Event] WARNING: Worker %d DEAD.\n",worker_id);
+            warn_worker_jobs(worker_id,text);
+            rescue_dead_worker_jobs(worker_id);
+        }
     }
     remove_client(fd);
     close(fd);
@@ -261,6 +311,7 @@ int main(int argc,char *argv[]){
     // a client leaving mid-send should not kill the scheduler
     signal(SIGPIPE,SIG_IGN);
     worker_table_init();
+    start_heartbeat_monitor();
 
     int listen_fd=open_listen_socket(tcp_port);
     if(listen_fd==-1){
