@@ -69,7 +69,7 @@ void handle_user_command(const char *cmd_line, int server_fd) {
     }
     else if (!strcmp(word, "logs")) {
         struct logs_req_payload p;
-        if (sscanf(cmd_line, "logs %d", &p.job_id)!=1) printf("usage: logs <job_id> [-f]\n");
+        if (sscanf(cmd_line, "logs %d", &p.job_id)!=1 || p.job_id<=0) printf("usage: logs <job_id> [-f]\n");
         else {
             p.follow=strstr(cmd_line, "-f")!=NULL; // -f anywhere on the line means follow
             logs_job=p.job_id;
@@ -105,7 +105,7 @@ void print_status_reply(const struct status_resp_payload *r) {
     const char *sn=(unsigned)r->state<sizeof(state_name)/sizeof(state_name[0]) ? state_name[r->state] : "UNKNOWN";
     printf("Job %d [%s]\n", r->job_id, sn);
     printf("  - User: %s\n", r->owner);
-    if (r->retry_count>0) printf("  - Attempts: %d\n", r->retry_count);
+    if (r->retry_count>0) printf("  - Attempts: %d\n", r->retry_count+1); // +1 counts the current run, same as the "(attempt n)" events
 
     if (r->state==JOB_RUNNING) {
         printf("  - Current RAM: %" PRIu64 "MB / %dMB Limit\n", r->cur_ram_mb, r->ram_limit_mb); // PRIu64 is the right printf letter for uint64_t on every platform

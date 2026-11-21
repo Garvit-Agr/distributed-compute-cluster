@@ -131,8 +131,11 @@ void handle_logs(int fd,void *payload,uint32_t len){
     reply.head.is_eof=1;
     pthread_mutex_lock(&clients_lock);
     job_t *job=job_table_lookup(req->job_id);
-    // -f on a job that hasn't ended,this client keeps getting its output
-    if(req->follow==1 && job!=NULL && (job->state==JOB_QUEUED || job->state==JOB_RUNNING)){
+    pthread_mutex_lock(&job_table_lock); // other threads change the state,read it under the lock
+    int ended=job==NULL || job->state==JOB_COMPLETED || job->state==JOB_FAILED || job->state==JOB_CANCELLED || job->state==JOB_FAILED_PERMANENT;
+    pthread_mutex_unlock(&job_table_lock);
+    // -f on a job that hasn't ended (waiting,queued,running or lost on its way back),this client keeps getting its output
+    if(req->follow==1 && !ended){
         reply.head.is_eof=0;
         for(int i=0;i<client_count;i++){
             if(clients[i].fd==fd){
