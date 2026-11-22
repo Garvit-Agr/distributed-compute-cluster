@@ -18,11 +18,15 @@ void handle_user_command(const char *cmd_line, int server_fd);
 // defined in protocol.h
 struct job_submit_payload;
 struct status_resp_payload;
+struct cron_list_resp_payload;
 
 // fills out from "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n]", 0 ok, -1 bad input
 int parse_submit_command(const char *cmd_line, struct job_submit_payload *out);
 
 // prints a status reply, live ram/faults/cpu while running, peak ram once done, plus retries and fail reason
 void print_status_reply(const struct status_resp_payload *r);
+
+// prints the crons reply as [CRON TABLE] ID | Interval | Runs | Owner | Command
+void print_cron_table(const struct cron_list_resp_payload *r);
 
 #endif
