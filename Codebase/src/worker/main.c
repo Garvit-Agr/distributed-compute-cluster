@@ -68,7 +68,11 @@ static int connect_to_scheduler(const char *ip, int port)
 // send our capacity, wait for the ack and keep the id it carries
 static int register_with_scheduler(int fd, int cores, int ram_mb, int gpus)
 {
-    struct worker_register_payload reg = { cores, ram_mb, gpus };
+    // zero first so fields added later are never garbage
+    struct worker_register_payload reg={0};
+    reg.cores=cores;
+    reg.ram_mb=ram_mb;
+    reg.gpus=gpus;
     struct msg_header hdr;
     void *payload = NULL;
 
