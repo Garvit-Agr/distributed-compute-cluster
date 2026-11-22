@@ -51,7 +51,13 @@ typedef enum {
     MSG_CRON_CANCEL,
 
     // scheduler -> client: answer to cancel
-    MSG_CANCEL_RESP
+    MSG_CANCEL_RESP,
+
+    // milestone 3
+    MSG_CRON_LIST_RESP, // scheduler -> client: answer to MSG_CRON_LIST
+    MSG_CRON_CANCEL_RESP, // scheduler -> client: answer to MSG_CRON_CANCEL
+    MSG_PREEMPT_KILL, // scheduler -> worker: cancel_payload,kill it to make room
+    MSG_CACHE_EVICT_NOTIFY // worker -> scheduler: cache_evict_payload
 } msg_type_t;
 
 // fixed header sent before every payload
@@ -66,6 +72,8 @@ struct worker_register_payload {
     int32_t cores;
     int32_t ram_mb;
     int32_t gpus;
+    int32_t n_cached; // binaries already in this worker's cache/
+    char cached_shas[MAX_CACHED_BINARIES][SHA_HEX_LEN];
 };
 
 // scheduler -> worker: assigned id
@@ -86,6 +94,13 @@ struct job_submit_payload {
     int32_t gpus;
     int32_t time_sec;
     int32_t prio;
+    int32_t preemptible; // 1 with -preemptible
+    int32_t group_id; // 0 if no -group
+    int32_t every_sec; // 0 normal job,>0 cron interval
+    int32_t n_deps;
+    int32_t deps[MAX_SUBMIT_DEPS]; // job ids from -depends-on
+    int32_t n_dep_groups;
+    int32_t dep_groups[MAX_SUBMIT_GROUPS]; // group ids from -depends-on g<id>
 };
 
 // scheduler -> worker: job to run, binary bytes follow
@@ -95,7 +110,10 @@ struct job_assign_payload {
     int32_t is_path_cmd;
     int32_t ram_mb;
     int32_t time_sec;
-    uint32_t binary_size;
+    uint32_t binary_size; // 0 when is_cached is 1
+    int32_t preemptible;
+    int32_t is_cached; // 1 means no bytes follow,use the worker's cached copy
+    char sha256_hex[SHA_HEX_LEN]; // "" for PATH commands
 };
 
 // worker -> scheduler: output bytes follow
@@ -111,7 +129,7 @@ struct job_complete_payload {
     int32_t term_signal;
     int32_t timed_out;
     int32_t was_cancelled; // 1 if the worker killed it because of MSG_CANCEL
-    int32_t reserved;
+    int32_t was_preempted; // 1 if the worker killed it to make room for a priority 1 job
     uint64_t peak_ram_mb; // final numbers,so even very short jobs have them
     uint64_t page_faults;
     uint64_t cpu_time_ms;
@@ -131,8 +149,10 @@ struct cancel_resp_payload {
 
 // scheduler -> client: status is 0 or QUEUE_FULL
 struct submit_ack_payload {
-    int32_t status;
+    int32_t status; // 0,QUEUE_FULL or DEP_NOT_FOUND
     int32_t job_id;
+    int32_t cron_id; // >0 for -every,else 0
+    int32_t waiting_on; // 0 if queued,else the first unfinished dependency
 };
 
 // client -> scheduler: job to look up
@@ -194,6 +214,43 @@ struct heartbeat_payload {
     int32_t n_jobs; // filled entries in jobs[]
     int32_t reserved;
     struct job_telemetry jobs[MAX_JOBS_PER_HEARTBEAT];
+};
+
+// worker -> scheduler: a binary it evicted from its cache
+struct cache_evict_payload {
+    char sha256_hex[SHA_HEX_LEN];
+};
+
+// worker -> scheduler (MSG_CACHE_REPORT): told it had this binary,but the file is gone
+struct cache_missing_payload {
+    int32_t job_id;
+    char sha256_hex[SHA_HEX_LEN];
+};
+
+// one cron template,for the crons command
+struct cron_entry_info {
+    int32_t cron_id;
+    int32_t every_sec;
+    int32_t run_count;
+    char owner[32];
+    char command[128];
+};
+
+// scheduler -> client: answer to MSG_CRON_LIST
+struct cron_list_resp_payload {
+    int32_t count;
+    struct cron_entry_info entries[MAX_CRON_TEMPLATES];
+};
+
+// client -> scheduler: MSG_CRON_CANCEL
+struct cron_cancel_req_payload {
+    int32_t cron_id;
+};
+
+// scheduler -> client: answer to cancel-cron
+struct cron_cancel_resp_payload {
+    int32_t ok; // 1 cancelled,0 error
+    char message[128];
 };
 
 // send/recv exactly len bytes,0 on success,-1 on error

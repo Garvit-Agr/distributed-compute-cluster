@@ -32,6 +32,25 @@
 // queue_push() and submit ack status when the queue is full
 #define QUEUE_FULL -2
 
+// hex hash + '\0',moved here from worker_info.h
+#define SHA_HEX_LEN 65
+
+// most binaries one worker reports,moved here from worker_info.h
+#define MAX_CACHED_BINARIES 64
+
+// worker cache limit in MB,OSN_CACHE_SIZE_MB can change it
+#define DEFAULT_CACHE_SIZE_MB 512
+
+// job ids and g<id> groups in one -depends-on
+#define MAX_SUBMIT_DEPS 16
+#define MAX_SUBMIT_GROUPS 16
+
+// most cron templates at once
+#define MAX_CRON_TEMPLATES 64
+
+// submit ack status when a dependency job or group doesn't exist
+#define DEP_NOT_FOUND -3
+
 // timestamped [HH:MM:SS] [TAG] logger
 void log_line(const char *tag, const char *fmt, ...);
 

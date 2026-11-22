@@ -112,7 +112,7 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     // save it to get an id,then put it in the queue
     job_t *new_job=job_table_register(&job);
     int id=new_job->job_id;
-    struct submit_ack_payload ack;
+    struct submit_ack_payload ack={0};
     if(queue_push(id)==0){
         ack.status=0;
         ack.job_id=id;
