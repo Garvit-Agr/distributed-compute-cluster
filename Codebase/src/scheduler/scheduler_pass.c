@@ -7,6 +7,39 @@
 // only one pass runs at a time,so a job never gets two workers
 pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 
+// from worker_table.c
+int worker_total_cores(void);
+
+// last quota skip we logged,so the same pair isn't logged every second
+unsigned int last_skipped=0;
+unsigned int last_favored=0;
+
+// cores held by this user's RUNNING jobs
+int user_cores(const char *owner){
+    int cores=0;
+    unsigned int id=1;
+    job_t *job=job_table_lookup(id);
+    while(job!=NULL){
+        if(job->state==JOB_RUNNING && strcmp(job->owner,owner)==0){
+            cores=cores+job->req_cores;
+        }
+        id++;
+        job=job_table_lookup(id);
+    }
+    return cores;
+}
+
+// a QUEUED job of another user who isn't over half the cores,0 if none
+unsigned int other_user_job(unsigned int *ids,int count,const char *owner,int total){
+    for(int i=0;i<count;i++){
+        job_t *job=job_table_lookup(ids[i]);
+        if(job->state==JOB_QUEUED && strcmp(job->owner,owner)!=0 && user_cores(job->owner)*2<=total){
+            return job->job_id;
+        }
+    }
+    return 0;
+}
+
 // sends the job to its worker,the binary bytes go right after it
 void send_job_assign(job_t *job,int worker_id){
     struct job_assign_payload head={0};
@@ -69,11 +102,26 @@ void run_scheduling_pass(sched_algo_t algo){
     pthread_mutex_lock(&pass_lock);
     unsigned int ids[MAX_QUEUE_SIZE];
     int count=order_queued_jobs(algo,ids,MAX_QUEUE_SIZE);
+    int total=worker_total_cores();
 
     for(int i=0;i<count;i++){
         job_t *job=job_table_lookup(ids[i]);
         struct worker_node worker;
         struct worker_node other;
+
+        // fair share: a user holding more than half the cores waits while another user is waiting
+        if(user_cores(job->owner)*2>total){
+            unsigned int favored=other_user_job(ids,count,job->owner,total);
+            if(favored!=0){
+                if(job->job_id!=last_skipped || favored!=last_favored){
+                    job_t *f=job_table_lookup(favored);
+                    log_line("SCHEDULER","Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",job->job_id,job->owner,favored,f->owner);
+                    last_skipped=job->job_id;
+                    last_favored=favored;
+                }
+                continue;
+            }
+        }
 
         // match and choose: the least busy worker with room,then reserve its resources
         int fits=worker_choose_best(job->req_cores,job->req_ram_mb,job->req_gpus,&worker,&other);

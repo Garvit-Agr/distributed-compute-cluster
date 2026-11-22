@@ -264,7 +264,18 @@ void worker_set_draining(int worker_id){
     }
 }
 
-// stubs,the real ones come in Milestone 2
+// cores of every worker that isn't DEAD,for the fair-share quota
+int worker_total_cores(void){
+    int total=0;
+    pthread_mutex_lock(&table_lock);
+    for(int i=0;i<MAX_WORKERS;i++){
+        if(cluster[i].worker_id!=0 && cluster[i].state!=WORKER_DEAD){
+            total=total+cluster[i].total_cores;
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+    return total;
+}
 
 // once a second,marks workers SUSPECTED or DEAD when their heartbeats are late
 void *heartbeat_monitor(void *arg){
