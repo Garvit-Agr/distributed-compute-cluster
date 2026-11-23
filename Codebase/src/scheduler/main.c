@@ -106,6 +106,7 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     job.req_gpus=req->gpus;
     job.time_limit_sec=req->time_sec;
     job.base_prio=req->prio;
+    job.preemptible=req->preemptible;
     job.state=JOB_QUEUED;
     job.queue_enter_time=time(NULL);
 
@@ -202,6 +203,18 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
 
     char text[256];
     unsigned int id=job->job_id;
+
+    // killed to make room for a priority 1 job: back to the queue,not a failed attempt
+    if(done->was_preempted==1){
+        job->assigned_worker_id=0;
+        job->fail_reason[0]='\0';
+        job_table_update_state(id,JOB_QUEUED);
+        queue_requeue(id);
+        log_line("SCHEDULER","Job %u RUNNING -> QUEUED (preempted for Job %u)",id,job->held_for);
+        sprintf(text,"[Event] Job %u was preempted by Job %u and moved back to QUEUED.\n",id,job->held_for);
+        push_event(job->owner,text);
+        return;
+    }
     if(job->cancel_requested==1 || done->was_cancelled==1){
         if(job->cancelled_by[0]=='\0'){
             strcpy(job->cancelled_by,job->owner);

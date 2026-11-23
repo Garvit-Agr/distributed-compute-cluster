@@ -9,6 +9,7 @@ pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 
 // from worker_table.c
 int worker_total_cores(void);
+int worker_get_alive(int worker_id,struct worker_node *out);
 
 // last quota skip we logged,so the same pair isn't logged every second
 unsigned int last_skipped=0;
@@ -97,6 +98,92 @@ int order_queued_jobs(sched_algo_t algo,unsigned int *out,int max){
     return count;
 }
 
+// 1 if job a should be killed before job b: lower priority first,then the newer one
+int kill_first(job_t *a,job_t *b){
+    if(a->base_prio>b->base_prio){
+        return 1;
+    }
+    if(a->base_prio==b->base_prio && a->job_id>b->job_id){
+        return 1;
+    }
+    return 0;
+}
+
+// lists preemptible jobs on one worker in kill order,returns how many must die to fit p1 (0 if it can't fit)
+int pick_victims(job_t *p1,int worker_id,job_t **victims){
+    struct worker_node w;
+    if(worker_get_alive(worker_id,&w)!=0){
+        return 0;
+    }
+    int n=0;
+    unsigned int id=1;
+    job_t *job=job_table_lookup(id);
+    while(job!=NULL){
+        if(job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id && job->preemptible==1 && job->base_prio>1 && n<64){
+            int j=n;
+            while(j>0 && kill_first(job,victims[j-1])==1){
+                victims[j]=victims[j-1];
+                j--;
+            }
+            victims[j]=job;
+            n++;
+        }
+        id++;
+        job=job_table_lookup(id);
+    }
+
+    // take victims in that order until there is enough room
+    int cores=w.free_cores;
+    int ram=w.free_ram_mb;
+    int gpus=w.free_gpus;
+    for(int i=0;i<n;i++){
+        cores=cores+victims[i]->req_cores;
+        ram=ram+victims[i]->req_ram_mb;
+        gpus=gpus+victims[i]->req_gpus;
+        if(cores>=(int)p1->req_cores && ram>=(int)p1->req_ram_mb && gpus>=(int)p1->req_gpus){
+            return i+1;
+        }
+    }
+    return 0;
+}
+
+// a priority 1 job found no worker: kill just enough preemptible jobs on one worker to make room
+void try_preempt(job_t *p1){
+    // kills for this job are already on their way,wait for them instead of killing more
+    unsigned int id=1;
+    job_t *job=job_table_lookup(id);
+    while(job!=NULL){
+        if(job->state==JOB_RUNNING && job->held_for==p1->job_id){
+            return;
+        }
+        id++;
+        job=job_table_lookup(id);
+    }
+
+    // try the worker of each running preemptible job
+    job_t *victims[64];
+    id=1;
+    job=job_table_lookup(id);
+    while(job!=NULL){
+        if(job->state==JOB_RUNNING && job->preemptible==1){
+            int worker_id=job->assigned_worker_id;
+            int n=pick_victims(p1,worker_id,victims);
+            if(n>0){
+                for(int i=0;i<n;i++){
+                    struct cancel_payload kill={0};
+                    kill.job_id=victims[i]->job_id;
+                    victims[i]->held_for=p1->job_id;
+                    worker_send(worker_id,MSG_PREEMPT_KILL,&kill,sizeof(kill));
+                    log_line("SCHEDULER","Job %u preempted for Job %u (kill sent to Worker %d)",victims[i]->job_id,p1->job_id,worker_id);
+                }
+                return;
+            }
+        }
+        id++;
+        job=job_table_lookup(id);
+    }
+}
+
 // goes over the queue in order and gives each job a worker with room for it
 void run_scheduling_pass(sched_algo_t algo){
     pthread_mutex_lock(&pass_lock);
@@ -108,6 +195,15 @@ void run_scheduling_pass(sched_algo_t algo){
         job_t *job=job_table_lookup(ids[i]);
         struct worker_node worker;
         struct worker_node other;
+
+        // a preempted job waits until the priority 1 job that took its place has started
+        if(job->held_for!=0){
+            job_t *p1=job_table_lookup(job->held_for);
+            if(p1!=NULL && p1->state==JOB_QUEUED){
+                continue;
+            }
+            job->held_for=0;
+        }
 
         // fair share: a user holding more than half the cores waits while another user is waiting
         if(user_cores(job->owner)*2>total){
@@ -160,9 +256,14 @@ void run_scheduling_pass(sched_algo_t algo){
             }
             push_event(job->owner,msg);
         }
-        else if(algo==ALGO_FIFO){
-            // no match: FIFO waits until the job at the head fits
-            break;
+        else{
+            // no match: a priority 1 job may preempt,and FIFO waits until the head fits
+            if(job->base_prio==1){
+                try_preempt(job);
+            }
+            if(algo==ALGO_FIFO){
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&pass_lock);

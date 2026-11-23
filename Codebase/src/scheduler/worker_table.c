@@ -264,6 +264,19 @@ void worker_set_draining(int worker_id){
     }
 }
 
+// copies one ALIVE worker into out,0 if found,-1 if unknown or not ALIVE
+int worker_get_alive(int worker_id,struct worker_node *out){
+    int result=-1;
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w=find_worker(worker_id);
+    if(w!=NULL && w->state==WORKER_ALIVE){
+        *out=*w;
+        result=0;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return result;
+}
+
 // cores of every worker that isn't DEAD,for the fair-share quota
 int worker_total_cores(void){
     int total=0;
