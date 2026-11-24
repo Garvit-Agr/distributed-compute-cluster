@@ -239,6 +239,9 @@ void run_scheduling_pass(sched_algo_t algo){
             if(fits==1){
                 log_line("SCHEDULER","Job %u -> Worker %d (only qualifying worker)",id,w);
             }
+            else if(worker.running_jobs_count==0 && other.running_jobs_count>0){
+                log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: idle vs busy)",id,w,other.worker_id);
+            }
             else if(worker.cpu_load_pct<other.cpu_load_pct){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: CPU %.0f%% vs %.0f%%)",id,w,other.worker_id,worker.cpu_load_pct,other.cpu_load_pct);
             }

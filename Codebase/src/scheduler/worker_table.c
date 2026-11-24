@@ -347,8 +347,15 @@ void start_heartbeat_monitor(void){
     pthread_detach(thread);
 }
 
-// 1 if worker a is less busy than b: lower CPU,or the same CPU and fewer jobs
+// 1 if worker a is less busy than b: idle first,then lower CPU,then fewer jobs
 int less_busy(struct worker_node *a,struct worker_node *b){
+    // an idle worker (no running jobs) always beats a busy one
+    if(a->running_jobs_count==0 && b->running_jobs_count>0){
+        return 1;
+    }
+    if(a->running_jobs_count>0 && b->running_jobs_count==0){
+        return 0;
+    }
     if(a->cpu_load_pct<b->cpu_load_pct){
         return 1;
     }
