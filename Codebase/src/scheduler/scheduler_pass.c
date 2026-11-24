@@ -10,6 +10,7 @@ pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 // from worker_table.c
 int worker_total_cores(void);
 int worker_get_alive(int worker_id,struct worker_node *out);
+int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up);
 
 // last quota skip we logged,so the same pair isn't logged every second
 unsigned int last_skipped=0;
@@ -49,10 +50,21 @@ void send_job_assign(job_t *job,int worker_id){
 
     // PATH commands like ls send no bytes
     head.is_path_cmd=is_path_command(job->binary_path);
-    if(head.is_path_cmd==0){
+    strcpy(head.sha256_hex,job->sha256_hex);
+    if(head.is_path_cmd==0 && job->sha256_hex[0]!='\0' && cache_tracker_has_sha(worker_id,job->sha256_hex)==1){
+        // the worker has it already: send only the hash
+        head.is_cached=1;
+        log_line("SCHEDULER","Job %u: %s already cached (sha %.8s...) on Worker %d, not sending",job->job_id,job->binary_path,job->sha256_hex,worker_id);
+    }
+    else if(head.is_path_cmd==0){
         read_binary_file(job->binary_path,&bin,&size);
+        log_line("SCHEDULER","Job %u: sent %s (%u bytes, sha %.8s...) -> Worker %d",job->job_id,job->binary_path,size,job->sha256_hex,worker_id);
+        if(size>0 && job->sha256_hex[0]!='\0'){
+            cache_tracker_add_sha(worker_id,job->sha256_hex);
+        }
     }
     head.job_id=job->job_id;
+    head.preemptible=job->preemptible;
     strncpy(head.binary_name,job->binary_path,255);
     head.ram_mb=job->req_ram_mb;
     head.time_sec=job->time_limit_sec;
@@ -220,7 +232,7 @@ void run_scheduling_pass(sched_algo_t algo){
         }
 
         // match and choose: the least busy worker with room,then reserve its resources
-        int fits=worker_choose_best(job->req_cores,job->req_ram_mb,job->req_gpus,&worker,&other);
+        int fits=worker_choose_best_sha(job->req_cores,job->req_ram_mb,job->req_gpus,job->sha256_hex,&worker,&other);
         int found=-1;
         if(fits>0){
             found=worker_allocate_resources(worker.worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
@@ -231,9 +243,7 @@ void run_scheduling_pass(sched_algo_t algo){
             queue_remove(job->job_id);
             job->assigned_worker_id=worker.worker_id;
             job_table_update_state(job->job_id,JOB_RUNNING);
-            send_job_assign(job,worker.worker_id);
-
-            // log why this worker
+            // log why this worker,before sending (sending marks the binary as cached)
             unsigned int id=job->job_id;
             int w=worker.worker_id;
             if(fits==1){
@@ -242,12 +252,21 @@ void run_scheduling_pass(sched_algo_t algo){
             else if(worker.running_jobs_count==0 && other.running_jobs_count>0){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: idle vs busy)",id,w,other.worker_id);
             }
+            else if(cache_tracker_has_sha(w,job->sha256_hex)==1 && cache_tracker_has_sha(other.worker_id,job->sha256_hex)==0){
+                const char *group="both busy";
+                if(worker.running_jobs_count==0){
+                    group="both idle";
+                }
+                log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: binary cached vs not cached, %s)",id,w,other.worker_id,group);
+            }
             else if(worker.cpu_load_pct<other.cpu_load_pct){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: CPU %.0f%% vs %.0f%%)",id,w,other.worker_id,worker.cpu_load_pct,other.cpu_load_pct);
             }
             else{
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: %d vs %d running jobs)",id,w,other.worker_id,worker.running_jobs_count,other.running_jobs_count);
             }
+
+            send_job_assign(job,w);
 
             // tell the owner it started,a retried job also shows its attempt
             char msg[100];
