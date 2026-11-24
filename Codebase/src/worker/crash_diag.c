@@ -22,6 +22,9 @@ void format_crash_diagnosis(int wait_status,int kill_reason,int time_limit_sec,i
         case KILL_MEMORY:
             snprintf(out,len,"Memory limit exceeded (%dMB)",ram_limit_mb);
             return;
+        case KILL_PREEMPTED:
+            snprintf(out,len,"Preempted to make room for a priority 1 job");
+            return;
         default:
             break;
     }
