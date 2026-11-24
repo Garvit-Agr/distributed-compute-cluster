@@ -228,3 +228,19 @@ void handle_cancel(int fd,void *payload,uint32_t len){
     }
     send_packet(fd,MSG_CANCEL_RESP,&resp,sizeof(resp));
 }
+
+// crons: sends the template list,empty till phase 2
+void handle_crons(int fd){
+    struct cron_list_resp_payload resp; // about 11 KB,fine on a thread's 512 KB stack
+    cron_get_list(&resp); // fills it,count 0 for now
+    send_packet(fd,MSG_CRON_LIST_RESP,&resp,sizeof(resp));
+}
+
+// cancel-cron <id>: not done yet,always says so
+void handle_cancel_cron(int fd,void *payload,uint32_t len){
+    (void)payload;
+    (void)len;
+    struct cron_cancel_resp_payload resp={0}; // ok stays 0
+    snprintf(resp.message,sizeof(resp.message),"Cron not implemented");
+    send_packet(fd,MSG_CRON_CANCEL_RESP,&resp,sizeof(resp));
+}

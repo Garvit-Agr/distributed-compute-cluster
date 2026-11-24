@@ -311,3 +311,9 @@ int cancel_running_job(int job_id){
     pthread_mutex_unlock(&active_jobs_lock);
     return -1;
 }
+
+// stub: kill a job for MSG_PREEMPT_KILL, -1 means not running here
+int preempt_running_job(int job_id){
+    (void)job_id;
+    return -1;
+}

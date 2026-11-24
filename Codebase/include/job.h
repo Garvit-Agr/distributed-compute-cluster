@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
+#include "common.h" // SHA_HEX_LEN
 
 #define MAX_DEPS 64 // -depends-on 1,2,g3 after groups are expanded
 
@@ -64,6 +65,11 @@ typedef struct job_t {
     uint32_t group_id; // 0 if no -group
     int preemptible;
     uint32_t held_for; // p1 job that took our resources, we wait till it starts, 0 if none
+    int deps_remaining; // parents not done yet, 0 means it can be queued
+    uint32_t every_sec; // >0 only on copies made by a cron template
+    int is_cron_instance; // 1 if a cron template made this job
+    int cron_template_id; // which template, 0 if none
+    char sha256_hex[SHA_HEX_LEN]; // hash of the binary, filled on register, "" for PATH commands
 
     // M4, the checkpoint bytes live with the scheduler, only their info sits here
     uint32_t migrated_from; // worker to skip on the next pick, 0 if none
@@ -98,5 +104,25 @@ void handle_cancel(int fd, void *payload, uint32_t len);
 int job_append_log_chunk(unsigned int job_id, const char *data, uint32_t len); // 0 ok, -1 no such job
 int job_copy_log(unsigned int job_id, char *out); // copies the stored output oldest first, returns bytes copied
 void log_buffer_job_finished(unsigned int job_id); // sends eof to every follower
+
+// defined in protocol.h
+struct job_submit_payload;
+struct cron_list_resp_payload;
+
+// dependency_mgr.c
+void dependency_mgr_init(void);
+int dependency_register_job(job_t *job, const struct job_submit_payload *req); // 0 queued (pushed), 1 waiting, DEP_NOT_FOUND
+void dependency_on_job_completed(unsigned int job_id);
+void dependency_on_job_failed_or_cancelled(unsigned int job_id); // cancels every job waiting on it, all the way down the chain
+
+// cron_manager.c
+void cron_manager_init(void); // starts the 1 s timer thread
+int cron_register_template(const struct job_submit_payload *req, const char *owner); // cron id, -1 if the table is full
+int cron_cancel_template(int cron_id, const char *requester); // 0 ok, -1 no such cron, -2 not the owner
+void cron_get_list(struct cron_list_resp_payload *resp);
+
+// client_requests.c, crons and cancel-cron
+void handle_crons(int fd);
+void handle_cancel_cron(int fd, void *payload, uint32_t len);
 
 #endif
