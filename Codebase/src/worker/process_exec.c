@@ -105,6 +105,8 @@ pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_p
         _exit(127);
     }
 
+    // parent sets the group too, so a kill(-pid) right after fork can't miss it
+    setpgid(pid,pid);
     return pid;
 }
 
@@ -253,12 +255,16 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     }
     done.timed_out=final.kill_reason==KILL_TIMEOUT || done.term_signal==SIGXCPU;
     done.was_cancelled=final.kill_reason==KILL_CANCELLED;
+    done.was_preempted=final.kill_reason==KILL_PREEMPTED;
     done.peak_ram_mb=final.peak_ram_mb;
     done.page_faults=final.page_faults;
     done.cpu_time_ms=final.cpu_time_ms;
     format_crash_diagnosis(status,final.kill_reason,job->time_sec,job->ram_mb,done.reason,sizeof(done.reason));
 
-    if(done.reason[0]!='\0'){
+    if(done.was_preempted){
+        // not a failure, the scheduler puts it back in the queue
+        log_line(worker_tag,"Job %d PREEMPTED (killed to make room for a priority 1 job).",job->job_id);
+    }else if(done.reason[0]!='\0'){
         log_line("ERROR","Job %d Failed. Diagnosis: %s",job->job_id,done.reason);
     }else{
         log_line(worker_tag,"Job %d COMPLETED (exit code 0).",job->job_id);
@@ -312,8 +318,24 @@ int cancel_running_job(int job_id){
     return -1;
 }
 
-// stub: kill a job for MSG_PREEMPT_KILL, -1 means not running here
+// MSG_PREEMPT_KILL: SIGKILL the job's whole process group, -1 if it isn't running here
 int preempt_running_job(int job_id){
-    (void)job_id;
+    pthread_mutex_lock(&active_jobs_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(active_jobs[i].active==1 && active_jobs[i].job_id==job_id){
+            // keep a reason that's already set (timeout, cancel), otherwise mark it preempted
+            if(active_jobs[i].kill_reason==KILL_NONE){
+                active_jobs[i].kill_reason=KILL_PREEMPTED;
+            }
+            pid_t target_pid=active_jobs[i].pid;
+            // negative pid = the whole group, so anything the job forked dies too
+            if(kill(-target_pid,SIGKILL)<0){
+                kill(target_pid,SIGKILL);
+            }
+            pthread_mutex_unlock(&active_jobs_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&active_jobs_lock);
     return -1;
 }

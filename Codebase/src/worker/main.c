@@ -73,6 +73,8 @@ static int register_with_scheduler(int fd, int cores, int ram_mb, int gpus)
     reg.cores=cores;
     reg.ram_mb=ram_mb;
     reg.gpus=gpus;
+    // binaries already in cache/, so the scheduler won't resend them
+    reg.n_cached=worker_cache_list(reg.cached_shas,MAX_CACHED_BINARIES);
     struct msg_header hdr;
     void *payload = NULL;
 
@@ -90,6 +92,9 @@ static int register_with_scheduler(int fd, int cores, int ram_mb, int gpus)
     worker_id = ack->worker_id;
     snprintf(worker_tag, sizeof(worker_tag), "WORKER %d", worker_id);
     free(payload);
+    if(reg.n_cached>0){
+        log_line(worker_tag,"Reported %d cached binaries to the scheduler.",reg.n_cached);
+    }
     return 0;
 }
 
@@ -98,11 +103,16 @@ struct job_thread_arg {
     struct job_assign_payload job;
     char bin_path[512];
     int sched_fd;
+    int pinned; // 1 if job.sha256_hex is pinned in the cache
 };
 
 static void *job_thread(void *p){
     struct job_thread_arg *a=p;
     execute_and_monitor_job(&a->job,a->bin_path,a->sched_fd);
+    // every way the job ends comes back here, so the pin never leaks
+    if(a->pinned){
+        worker_cache_unpin(a->job.sha256_hex);
+    }
     free(a);
 
     pthread_mutex_lock(&pid_lock);
@@ -138,6 +148,52 @@ static int write_all(int fd,const char *buf,uint32_t len){
     return 0;
 }
 
+// copies the cached binary into the job folder with 0755, 0 ok, -1 error
+static int copy_cached_binary(const char *src,const char *dst){
+    int in=open(src,O_RDONLY);
+    if(in<0){
+        return -1;
+    }
+    // an old copy may still be running, unlink so we write a fresh file
+    unlink(dst);
+    int out=open(dst,O_WRONLY|O_CREAT|O_TRUNC,0755);
+    if(out<0){
+        close(in);
+        return -1;
+    }
+    char buf[8192];
+    ssize_t n;
+    int ok=0;
+    while((n=read(in,buf,sizeof(buf)))!=0){
+        if(n<0){
+            if(errno==EINTR){
+                continue;
+            }
+            ok=-1;
+            break;
+        }
+        if(write_all(out,buf,(uint32_t)n)<0){
+            ok=-1;
+            break;
+        }
+    }
+    close(in);
+    if(close(out)<0){
+        ok=-1;
+    }
+    return ok;
+}
+
+// scheduler thought we had this binary but it's gone, it will resend the full file
+static void report_cache_missing(int sched_fd,const struct job_assign_payload *job){
+    struct cache_missing_payload miss;
+    memset(&miss,0,sizeof(miss));
+    miss.job_id=job->job_id;
+    snprintf(miss.sha256_hex,sizeof(miss.sha256_hex),"%s",job->sha256_hex);
+    log_line(worker_tag,"Job %d: cached binary (sha %.8s...) is missing, asking for the full file.",job->job_id,job->sha256_hex);
+    send_packet(sched_fd,MSG_CACHE_REPORT,&miss,sizeof(miss));
+}
+
 // save the binary into the job folder (unless it's a PATH command) and start a job thread
 static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
     if(len<sizeof(struct job_assign_payload)){
@@ -152,18 +208,15 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
     }
     memcpy(&a->job,payload,sizeof(a->job));
     a->job.binary_name[sizeof(a->job.binary_name)-1]='\0';
+    a->job.sha256_hex[sizeof(a->job.sha256_hex)-1]='\0';
     a->sched_fd=sched_fd;
+    a->pinned=0;
 
     if(a->job.is_path_cmd){
-        // bare command like ls, execvp finds it in PATH
+        // bare command like ls, execvp finds it in PATH, never cached
         snprintf(a->bin_path,sizeof(a->bin_path),"%s",a->job.binary_name);
     }else{
-        // binary bytes follow the struct, write them as /tmp/osn_job_<id>/<name> with 0755
-        if(len-sizeof(a->job)<a->job.binary_size){
-            report_assign_failure(sched_fd,a->job.job_id,"binary arrived incomplete");
-            free(a);
-            return;
-        }
+        // the job runs from /tmp/osn_job_<id>/<name>
         char dir_path[256];
         snprintf(dir_path,sizeof(dir_path),"/tmp/osn_job_%d",a->job.job_id);
         mkdir(dir_path,0777);
@@ -172,21 +225,57 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
         name=name ? name+1 : a->job.binary_name;
         snprintf(a->bin_path,sizeof(a->bin_path),"%s/%s",dir_path,name);
 
-        // an old copy may still be running (rescued job, same machine), unlink so we write a fresh file
-        unlink(a->bin_path);
-
-        int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC,0755);
-        if(fd<0 || write_all(fd,payload+sizeof(a->job),a->job.binary_size)<0){
-            char why[96];
-            snprintf(why,sizeof(why),"could not save the binary: %s",strerror(errno));
-            if(fd>=0){
-                close(fd);
+        if(a->job.is_cached){
+            // no bytes sent: pin first so nothing evicts it, then copy it out of cache/
+            char cache_path[1024];
+            worker_cache_pin(a->job.sha256_hex);
+            if(worker_cache_lookup(a->job.sha256_hex,cache_path,sizeof(cache_path))!=0){
+                worker_cache_unpin(a->job.sha256_hex);
+                rmdir(dir_path);
+                report_cache_missing(sched_fd,&a->job);
+                free(a);
+                return;
             }
-            report_assign_failure(sched_fd,a->job.job_id,why);
-            free(a);
-            return;
+            a->pinned=1;
+            if(copy_cached_binary(cache_path,a->bin_path)<0){
+                char why[96];
+                snprintf(why,sizeof(why),"could not copy the cached binary: %s",strerror(errno));
+                worker_cache_unpin(a->job.sha256_hex);
+                report_assign_failure(sched_fd,a->job.job_id,why);
+                free(a);
+                return;
+            }
+            log_line(worker_tag,"Job %d: running %s from cache (sha %.8s...).",a->job.job_id,name,a->job.sha256_hex);
+        }else{
+            // binary bytes follow the struct, write them with 0755
+            if(len-sizeof(a->job)<a->job.binary_size){
+                report_assign_failure(sched_fd,a->job.job_id,"binary arrived incomplete");
+                free(a);
+                return;
+            }
+
+            // an old copy may still be running (rescued job, same machine), unlink so we write a fresh file
+            unlink(a->bin_path);
+
+            int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC,0755);
+            if(fd<0 || write_all(fd,payload+sizeof(a->job),a->job.binary_size)<0){
+                char why[96];
+                snprintf(why,sizeof(why),"could not save the binary: %s",strerror(errno));
+                if(fd>=0){
+                    close(fd);
+                }
+                report_assign_failure(sched_fd,a->job.job_id,why);
+                free(a);
+                return;
+            }
+            close(fd);
+
+            // keep a copy in cache/ for next time (may evict old ones), then pin it while the job runs
+            if(a->job.sha256_hex[0]!='\0' && worker_cache_store(a->job.sha256_hex,name,a->bin_path,sched_fd)==0){
+                worker_cache_pin(a->job.sha256_hex);
+                a->pinned=1;
+            }
         }
-        close(fd);
     }
 
     pthread_mutex_lock(&pid_lock);
@@ -198,6 +287,9 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
         pthread_mutex_lock(&pid_lock);
         running_job_threads--;
         pthread_mutex_unlock(&pid_lock);
+        if(a->pinned){
+            worker_cache_unpin(a->job.sha256_hex);
+        }
         report_assign_failure(sched_fd,a->job.job_id,"could not start a job thread");
         free(a);
         return;
@@ -304,6 +396,19 @@ static void handle_cancel(const void *payload,uint32_t len){
     }
 }
 
+// scheduler needs room for a priority 1 job, the job thread sends the result with was_preempted
+static void handle_preempt(const void *payload,uint32_t len){
+    if(len<sizeof(struct cancel_payload)){
+        return;
+    }
+    const struct cancel_payload *c=payload;
+    if(preempt_running_job(c->job_id)==0){
+        log_line(worker_tag,"Job %d preempt received, sent SIGKILL.",c->job_id);
+    }else{
+        log_line(worker_tag,"Job %d preempt received, but it is not running here.",c->job_id);
+    }
+}
+
 int main(int argc, char *argv[])
 {
     int req_cores = 1;
@@ -336,6 +441,9 @@ int main(int argc, char *argv[])
     }
 
     detect_and_clamp_resources(&req_cores, &req_ram);
+
+    // scan cache/ once before connecting, the list goes out with every register
+    worker_cache_init();
 
     log_line("WORKER", "Booting with %d cores, %dMB RAM, %d GPU", req_cores, req_ram, req_gpu);
 
@@ -420,6 +528,8 @@ int main(int argc, char *argv[])
                 handle_job_assign(sched_fd,payload,hdr.payload_len);
             }else if(hdr.type==MSG_CANCEL){
                 handle_cancel(payload,hdr.payload_len);
+            }else if(hdr.type==MSG_PREEMPT_KILL){
+                handle_preempt(payload,hdr.payload_len);
             }
             free(payload);
             payload=NULL;
