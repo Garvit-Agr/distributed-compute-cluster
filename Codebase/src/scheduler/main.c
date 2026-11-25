@@ -134,7 +134,8 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
             ack.cron_id=cron_id;
         }
         else{
-            ack.status=QUEUE_FULL;
+            // cron table full,-1 so the client doesn't say the job queue is full
+            ack.status=-1;
         }
         send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
         return;
