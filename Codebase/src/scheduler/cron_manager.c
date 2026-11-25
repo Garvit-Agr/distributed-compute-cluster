@@ -201,7 +201,7 @@ void cron_get_list(struct cron_list_resp_payload *resp){
         e->every_sec=t->every_sec;
         e->run_count=t->run_count;
         snprintf(e->owner,sizeof(e->owner),"%s",t->owner);
-        snprintf(e->command,sizeof(e->command),"%s",t->req.binary_path); // 256 into 128,cut short if it's longer
+        snprintf(e->command,sizeof(e->command),"%.127s",t->req.binary_path); // 256 into 128,.127 tells gcc the cut is on purpose
     }
     pthread_mutex_unlock(&cron_lock);
 }
