@@ -20,7 +20,8 @@ struct job_submit_payload;
 struct status_resp_payload;
 struct cron_list_resp_payload;
 
-// fills out from "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n]", 0 ok, -1 bad input
+// fills out from "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n] [-depends-on 1,g3] [-group n] [-preemptible] [-every s]"
+// 0 ok, -1 bad input, -2 -every with -depends-on
 int parse_submit_command(const char *cmd_line, struct job_submit_payload *out);
 
 // prints a status reply, live ram/faults/cpu while running, peak ram once done, plus retries and fail reason

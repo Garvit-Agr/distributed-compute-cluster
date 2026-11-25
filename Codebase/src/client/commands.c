@@ -10,7 +10,29 @@
 // job_state_t values in order, so the number in a status reply becomes a name
 static const char *state_name[]={"WAITING", "QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "LOST", "FAILED_PERMANENT"};
 
-// splits "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n]" into out, 0 ok, -1 bad input
+// reads "1,2,g3" into the job ids and group ids of out, 0 ok, -1 bad list
+static int parse_depends_on(char *list, struct job_submit_payload *out) {
+    if (list[0]==',' || list[strlen(list)-1]==',' || strstr(list, ",,")) return -1; // ",1", "1," or "1,,2" has an empty part strtok_r would skip
+    char *save;
+    for (char *t=strtok_r(list, ",", &save); t; t=strtok_r(NULL, ",", &save)) {
+        int is_group=(t[0]=='g' || t[0]=='G');
+        char *num=is_group ? t+1 : t;
+        size_t nl=strlen(num);
+        if (nl==0 || nl>9 || strspn(num, "0123456789")!=nl || atoi(num)<1) return -1; // digits only, so 0, -1 and junk fail
+        if (is_group) {
+            if (out->n_dep_groups>=MAX_SUBMIT_GROUPS) return -1;
+            out->dep_groups[out->n_dep_groups++]=atoi(num);
+        }
+        else {
+            if (out->n_deps>=MAX_SUBMIT_DEPS) return -1;
+            out->deps[out->n_deps++]=atoi(num);
+        }
+    }
+    return 0;
+}
+
+// splits "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n] [-depends-on 1,g3] [-group n] [-preemptible] [-every s]" into out
+// 0 ok, -1 bad input, -2 -every given together with -depends-on
 int parse_submit_command(const char *cmd_line, struct job_submit_payload *out) {
     char *copy=strdup(cmd_line); // strtok_r writes into the string, so it gets a copy
     if (!copy) return -1;
@@ -25,7 +47,15 @@ int parse_submit_command(const char *cmd_line, struct job_submit_payload *out) {
     else strcpy(out->binary_path, tok);
 
     while (ok && (tok=strtok_r(NULL, " \t", &save))!=NULL) {
+        if (!strcmp(tok, "-preemptible")) { // the only flag with no value after it
+            out->preemptible=1;
+            continue;
+        }
         char *val=strtok_r(NULL, " \t", &save);
+        if (val && !strcmp(tok, "-depends-on")) {
+            if (out->n_deps || out->n_dep_groups || parse_depends_on(val, out)<0) ok=0; // given twice counts as bad too
+            continue;
+        }
         size_t vl=val ? strlen(val) : 0;
         if (vl==0 || vl>9 || strspn(val, "0123456789")!=vl) { // digits only, so junk and negatives fail
             ok=0;
@@ -49,10 +79,14 @@ int parse_submit_command(const char *cmd_line, struct job_submit_payload *out) {
             got|=8;
         }
         else if (!strcmp(tok, "-gpu")) out->gpus=n;
+        else if (!strcmp(tok, "-group") && n>=1) out->group_id=n;
+        else if (!strcmp(tok, "-every") && n>=1) out->every_sec=n;
         else ok=0; // unknown flag, or a number out of range
     }
     free(copy);
-    return (ok && got==15) ? 0 : -1;
+    if (!ok || got!=15) return -1;
+    if (out->every_sec>0 && (out->n_deps>0 || out->n_dep_groups>0)) return -2; // the spec doesn't allow these two together
+    return 0;
 }
 
 // sends one line from the prompt as the matching request, replies are not read here yet
@@ -78,7 +112,9 @@ void handle_user_command(const char *cmd_line, int server_fd) {
     }
     else if (!strcmp(word, "submit")) {
         struct job_submit_payload p;
-        if (parse_submit_command(cmd_line, &p)<0) printf("usage: submit <binary> -cores <n> -ram <MB> -time <s> -prio <1-3> [-gpu <n>]\n");
+        int pr=parse_submit_command(cmd_line, &p);
+        if (pr==-2) printf("[Client] -every cannot be combined with -depends-on\n");
+        else if (pr<0) printf("usage: submit <binary> -cores <n> -ram <MB> -time <s> -prio <1-3> [-gpu <n>] [-depends-on <id|g<id>,...>] [-group <n>] [-preemptible] [-every <s>]\n");
         else r=send_packet(server_fd, MSG_JOB_SUBMIT, &p, sizeof(p));
     }
     else if (!strcmp(word, "cancel")) {
@@ -91,7 +127,18 @@ void handle_user_command(const char *cmd_line, int server_fd) {
             r=send_packet(server_fd, MSG_CANCEL, &p, sizeof(p)); // the reply comes back on the listener thread
         }
     }
-    else printf("unknown command, try nodes, submit, status, logs or cancel\n");
+    else if (!strcmp(word, "crons")) r=send_packet(server_fd, MSG_CRON_LIST, NULL, 0); // the table comes back on the listener thread
+    else if (!strcmp(word, "cancel-cron")) {
+        char *end;
+        long id=strtol(cmd_line+11, &end, 10); // same checks as cancel, 11 skips "cancel-cron"
+        while (*end==' ' || *end=='\t') end++;
+        if (end==cmd_line+11 || *end || id<=0 || id>INT32_MAX) printf("usage: cancel-cron <cron_id>\n");
+        else {
+            struct cron_cancel_req_payload p={.cron_id=(int32_t)id};
+            r=send_packet(server_fd, MSG_CRON_CANCEL, &p, sizeof(p));
+        }
+    }
+    else printf("unknown command, try nodes, submit, status, logs, cancel, crons or cancel-cron\n");
 
     if (r<0) printf("[Client] could not reach the scheduler\n");
 }
@@ -124,4 +171,22 @@ void print_status_reply(const struct status_resp_payload *r) {
     int on_worker=r->state!=JOB_QUEUED && r->state!=JOB_WAITING && r->state!=JOB_LOST && r->assigned_worker_id>0;
     if (on_worker) printf("[Job %d] Assigned to: Worker %d\n", r->job_id, r->assigned_worker_id);
     else printf("[Job %d] Assigned to: None\n", r->job_id);
+}
+
+// prints the crons reply as [CRON TABLE] ID | Interval | Runs | Owner | Command
+void print_cron_table(const struct cron_list_resp_payload *r) {
+    if (r->count<=0) {
+        printf("[CRON TABLE] No active cron jobs.\n");
+        return;
+    }
+    printf("[CRON TABLE]\n");
+    printf("%-4s | %-8s | %-5s | %-12s | %s\n", "ID", "Interval", "Runs", "Owner", "Command"); // %-8s pads on the right so the | line up
+    int n=r->count<MAX_CRON_TEMPLATES ? r->count : MAX_CRON_TEMPLATES; // never read past the array,whatever count says
+    for (int i=0; i<n; i++) {
+        const struct cron_entry_info *e=&r->entries[i];
+        char every[16];
+        snprintf(every, sizeof(every), "%ds", e->every_sec);
+        printf("%-4d | %-8s | %-5d | %-12.*s | %.*s\n", e->cron_id, every, e->run_count,
+               (int)sizeof(e->owner), e->owner, (int)sizeof(e->command), e->command);
+    }
 }
