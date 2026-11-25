@@ -122,22 +122,41 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     job.time_limit_sec=req->time_sec;
     job.base_prio=req->prio;
     job.preemptible=req->preemptible;
+    job.group_id=req->group_id;
     job.state=JOB_QUEUED;
     job.queue_enter_time=time(NULL);
+    struct submit_ack_payload ack={0};
 
-    // save it to get an id,then put it in the queue
+    // -every makes a cron template,not a job
+    if(req->every_sec>0){
+        int cron_id=cron_register_template(req,job.owner);
+        if(cron_id>0){
+            ack.cron_id=cron_id;
+        }
+        else{
+            ack.status=QUEUE_FULL;
+        }
+        send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
+        return;
+    }
+
+    // save it to get an id,then the dependency manager queues it or makes it wait
     job_t *new_job=job_table_register(&job);
     int id=new_job->job_id;
-    struct submit_ack_payload ack={0};
-    if(queue_push(id)==0){
-        ack.status=0;
+    log_line("SCHEDULER","Job %d SUBMITTED by %s",id,job.owner);
+    int result=dependency_register_job(new_job,req);
+    if(result==0 || result==1){
         ack.job_id=id;
-        log_line("SCHEDULER","Job %d SUBMITTED by %s",id,job.owner);
     }
     else{
-        ack.status=QUEUE_FULL;
-        ack.job_id=0;
-        job_table_update_state(id,JOB_FAILED);
+        ack.status=result;
+    }
+    // waiting: tell the client the first dependency that hasn't completed
+    for(int i=0;i<new_job->ndeps && result==1 && ack.waiting_on==0;i++){
+        job_t *parent=job_table_lookup(new_job->deps[i]);
+        if(parent!=NULL && parent->state!=JOB_COMPLETED){
+            ack.waiting_on=parent->job_id;
+        }
     }
     send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
 }
@@ -265,6 +284,14 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     }
     push_event(job->owner,text);
 
+    // jobs waiting on this one move on,or get cancelled if it didn't complete
+    if(job->state==JOB_COMPLETED){
+        dependency_on_job_completed(id);
+    }
+    else{
+        dependency_on_job_failed_or_cancelled(id);
+    }
+
     // tell logs -f clients the output is over
     pthread_mutex_lock(&clients_lock);
     send_to_followers(done->job_id,"",0,1);
@@ -324,6 +351,12 @@ void *handle_connection(void *arg){
         else if(hdr.type==MSG_CACHE_REPORT){
             handle_cache_missing(worker_id,payload,hdr.payload_len);
         }
+        else if(hdr.type==MSG_CRON_LIST){
+            handle_crons(fd);
+        }
+        else if(hdr.type==MSG_CRON_CANCEL){
+            handle_cancel_cron(fd,payload,hdr.payload_len);
+        }
         free(payload);
     }
 
@@ -364,6 +397,8 @@ int main(int argc,char *argv[]){
     signal(SIGPIPE,SIG_IGN);
     worker_table_init();
     cache_tracker_init();
+    dependency_mgr_init();
+    cron_manager_init();
     start_heartbeat_monitor();
 
     int listen_fd=open_listen_socket(tcp_port);
