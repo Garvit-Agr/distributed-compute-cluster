@@ -29,6 +29,7 @@ void rescue_job(job_t *job){
         log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
         sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
         push_event(job->owner,text);
+        dependency_on_job_failed_or_cancelled(id);
         return;
     }
 
@@ -47,6 +48,9 @@ void rescue_job(job_t *job){
         sprintf(text,"[Event] Job %u FAILED_PERMANENT (worker failed %d times).\n",id,MAX_RETRIES);
     }
     push_event(job->owner,text);
+    if(job->state==JOB_FAILED_PERMANENT){
+        dependency_on_job_failed_or_cancelled(id);
+    }
 }
 
 // every RUNNING job on a dead worker gets rescued,then the pass gives them new workers

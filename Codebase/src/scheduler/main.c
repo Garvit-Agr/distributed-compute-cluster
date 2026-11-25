@@ -6,11 +6,15 @@
 #include "protocol.h"
 #include "job.h"
 #include "worker_info.h"
+#include "worker_ops.h"
 
 // filled in from the command line
 int tcp_port=0;
 int discovery_port=DEFAULT_DISCOVERY_PORT;
 sched_algo_t scheduler_algo=ALGO_FIFO;
+
+// from scheduler_pass.c
+void send_job_assign(job_t *job,int worker_id);
 
 // from client_requests.c
 extern pthread_mutex_t clients_lock;
@@ -87,6 +91,13 @@ int handle_worker_register(int fd,void *payload,uint32_t len){
     ack.worker_id=worker_id;
     send_packet(fd,MSG_WORKER_REG_ACK,&ack,sizeof(ack));
     log_line("SCHEDULER","Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d",worker_id,reg->cores,reg->ram_mb,reg->gpus);
+
+    // binaries it already had in its cache/ when it started
+    int n=reg->n_cached;
+    if(n<0 || n>MAX_CACHED_BINARIES){
+        n=0;
+    }
+    cache_tracker_set_worker(worker_id,reg->cached_shas,n);
     return worker_id;
 }
 
@@ -101,27 +112,52 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     job_t job={0};
     find_username(fd,job.owner);
     strncpy(job.binary_path,req->binary_path,255);
+    // hash the program by its bytes,PATH commands like ls are never hashed
+    if(is_path_command(job.binary_path)==0){
+        compute_file_sha256(job.binary_path,job.sha256_hex);
+    }
     job.req_cores=req->cores;
     job.req_ram_mb=req->ram_mb;
     job.req_gpus=req->gpus;
     job.time_limit_sec=req->time_sec;
     job.base_prio=req->prio;
+    job.preemptible=req->preemptible;
+    job.group_id=req->group_id;
     job.state=JOB_QUEUED;
     job.queue_enter_time=time(NULL);
+    struct submit_ack_payload ack={0};
 
-    // save it to get an id,then put it in the queue
+    // -every makes a cron template,not a job
+    if(req->every_sec>0){
+        int cron_id=cron_register_template(req,job.owner);
+        if(cron_id>0){
+            ack.cron_id=cron_id;
+        }
+        else{
+            // cron table full,-1 so the client doesn't say the job queue is full
+            ack.status=-1;
+        }
+        send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
+        return;
+    }
+
+    // save it to get an id,then the dependency manager queues it or makes it wait
     job_t *new_job=job_table_register(&job);
     int id=new_job->job_id;
-    struct submit_ack_payload ack={0};
-    if(queue_push(id)==0){
-        ack.status=0;
+    log_line("SCHEDULER","Job %d SUBMITTED by %s",id,job.owner);
+    int result=dependency_register_job(new_job,req);
+    if(result==0 || result==1){
         ack.job_id=id;
-        log_line("SCHEDULER","Job %d SUBMITTED by %s",id,job.owner);
     }
     else{
-        ack.status=QUEUE_FULL;
-        ack.job_id=0;
-        job_table_update_state(id,JOB_FAILED);
+        ack.status=result;
+    }
+    // waiting: tell the client the first dependency that hasn't completed
+    for(int i=0;i<new_job->ndeps && result==1 && ack.waiting_on==0;i++){
+        job_t *parent=job_table_lookup(new_job->deps[i]);
+        if(parent!=NULL && parent->state!=JOB_COMPLETED){
+            ack.waiting_on=parent->job_id;
+        }
     }
     send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
 }
@@ -174,6 +210,20 @@ void handle_heartbeat(int worker_id,void *payload,uint32_t len){
     }
 }
 
+// the worker was told it had a binary but the file is gone: forget it and send the whole file
+void handle_cache_missing(int worker_id,void *payload,uint32_t len){
+    if(len<sizeof(struct cache_missing_payload)){
+        return;
+    }
+    struct cache_missing_payload *miss=payload;
+    cache_tracker_remove_sha(worker_id,miss->sha256_hex);
+    job_t *job=job_table_lookup(miss->job_id);
+    if(job!=NULL && job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id){
+        log_line("SCHEDULER","Job %u: Worker %d lost its cached copy, sending the full file",job->job_id,worker_id);
+        send_job_assign(job,worker_id);
+    }
+}
+
 // a job ended on a worker,saves how it ended and frees the worker's resources
 void handle_job_complete(int worker_id,void *payload,uint32_t len){
     if(len<sizeof(struct job_complete_payload)){
@@ -202,6 +252,18 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
 
     char text[256];
     unsigned int id=job->job_id;
+
+    // killed to make room for a priority 1 job: back to the queue,not a failed attempt
+    if(done->was_preempted==1){
+        job->assigned_worker_id=0;
+        job->fail_reason[0]='\0';
+        job_table_update_state(id,JOB_QUEUED);
+        queue_requeue(id);
+        log_line("SCHEDULER","Job %u RUNNING -> QUEUED (preempted for Job %u)",id,job->held_for);
+        sprintf(text,"[Event] Job %u was preempted by Job %u and moved back to QUEUED.\n",id,job->held_for);
+        push_event(job->owner,text);
+        return;
+    }
     if(job->cancel_requested==1 || done->was_cancelled==1){
         if(job->cancelled_by[0]=='\0'){
             strcpy(job->cancelled_by,job->owner);
@@ -222,6 +284,14 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         sprintf(text,"[Event] Job %u FAILED. Reason: %s\n",id,job->fail_reason);
     }
     push_event(job->owner,text);
+
+    // jobs waiting on this one move on,or get cancelled if it didn't complete
+    if(job->state==JOB_COMPLETED){
+        dependency_on_job_completed(id);
+    }
+    else{
+        dependency_on_job_failed_or_cancelled(id);
+    }
 
     // tell logs -f clients the output is over
     pthread_mutex_lock(&clients_lock);
@@ -275,6 +345,19 @@ void *handle_connection(void *arg){
         else if(hdr.type==MSG_CANCEL){
             handle_cancel(fd,payload,hdr.payload_len);
         }
+        else if(hdr.type==MSG_CACHE_EVICT_NOTIFY && hdr.payload_len>=sizeof(struct cache_evict_payload)){
+            struct cache_evict_payload *evict=payload;
+            cache_tracker_remove_sha(worker_id,evict->sha256_hex);
+        }
+        else if(hdr.type==MSG_CACHE_REPORT){
+            handle_cache_missing(worker_id,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_CRON_LIST){
+            handle_crons(fd);
+        }
+        else if(hdr.type==MSG_CRON_CANCEL){
+            handle_cancel_cron(fd,payload,hdr.payload_len);
+        }
         free(payload);
     }
 
@@ -287,6 +370,9 @@ void *handle_connection(void *arg){
             warn_worker_jobs(worker_id,text);
             rescue_dead_worker_jobs(worker_id);
         }
+    }
+    if(worker_id!=0){
+        cache_tracker_clear_worker(worker_id);
     }
     remove_client(fd);
     close(fd);
@@ -311,6 +397,9 @@ int main(int argc,char *argv[]){
     // a client leaving mid-send should not kill the scheduler
     signal(SIGPIPE,SIG_IGN);
     worker_table_init();
+    cache_tracker_init();
+    dependency_mgr_init();
+    cron_manager_init();
     start_heartbeat_monitor();
 
     int listen_fd=open_listen_socket(tcp_port);

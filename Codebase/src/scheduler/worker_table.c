@@ -264,7 +264,31 @@ void worker_set_draining(int worker_id){
     }
 }
 
-// stubs,the real ones come in Milestone 2
+// copies one ALIVE worker into out,0 if found,-1 if unknown or not ALIVE
+int worker_get_alive(int worker_id,struct worker_node *out){
+    int result=-1;
+    pthread_mutex_lock(&table_lock);
+    struct worker_node *w=find_worker(worker_id);
+    if(w!=NULL && w->state==WORKER_ALIVE){
+        *out=*w;
+        result=0;
+    }
+    pthread_mutex_unlock(&table_lock);
+    return result;
+}
+
+// cores of every worker that isn't DEAD,for the fair-share quota
+int worker_total_cores(void){
+    int total=0;
+    pthread_mutex_lock(&table_lock);
+    for(int i=0;i<MAX_WORKERS;i++){
+        if(cluster[i].worker_id!=0 && cluster[i].state!=WORKER_DEAD){
+            total=total+cluster[i].total_cores;
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+    return total;
+}
 
 // once a second,marks workers SUSPECTED or DEAD when their heartbeats are late
 void *heartbeat_monitor(void *arg){
@@ -323,8 +347,30 @@ void start_heartbeat_monitor(void){
     pthread_detach(thread);
 }
 
-// 1 if worker a is less busy than b: lower CPU,or the same CPU and fewer jobs
-int less_busy(struct worker_node *a,struct worker_node *b){
+// 1 if this worker already has the binary in its cache
+int has_binary(struct worker_node *w,const char *sha){
+    if(sha==NULL || sha[0]=='\0'){
+        return 0;
+    }
+    return cache_tracker_has_sha(w->worker_id,sha);
+}
+
+// 1 if worker a is a better pick than b: idle first,then cached binary,then lower CPU,then fewer jobs
+int less_busy(struct worker_node *a,struct worker_node *b,const char *sha){
+    // an idle worker (no running jobs) always beats a busy one
+    if(a->running_jobs_count==0 && b->running_jobs_count>0){
+        return 1;
+    }
+    if(a->running_jobs_count>0 && b->running_jobs_count==0){
+        return 0;
+    }
+    // both idle or both busy: the one that has the binary wins
+    if(has_binary(a,sha)==1 && has_binary(b,sha)==0){
+        return 1;
+    }
+    if(has_binary(a,sha)==0 && has_binary(b,sha)==1){
+        return 0;
+    }
     if(a->cpu_load_pct<b->cpu_load_pct){
         return 1;
     }
@@ -334,8 +380,8 @@ int less_busy(struct worker_node *a,struct worker_node *b){
     return 0;
 }
 
-// least busy ALIVE worker with room,runner_up is the next best,returns how many had room
-int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
+// best ALIVE worker with room for the job,runner_up is the next best,returns how many had room
+int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up){
     int count=0;
     pthread_mutex_lock(&table_lock);
     for(int i=0;i<MAX_WORKERS;i++){
@@ -350,14 +396,19 @@ int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,st
         if(count==1){
             *best=*w;
         }
-        else if(less_busy(w,best)==1){
+        else if(less_busy(w,best,sha)==1){
             *runner_up=*best;
             *best=*w;
         }
-        else if(count==2 || less_busy(w,runner_up)==1){
+        else if(count==2 || less_busy(w,runner_up,sha)==1){
             *runner_up=*w;
         }
     }
     pthread_mutex_unlock(&table_lock);
     return count;
+}
+
+// same without a binary,used when no hash is known
+int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
+    return worker_choose_best_sha(cores,ram_mb,gpus,"",best,runner_up);
 }
