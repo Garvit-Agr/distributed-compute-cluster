@@ -195,6 +195,7 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         log_line("SCHEDULER","Job %d %s -> CANCELLED (requested by %s)",id,from,user);
         snprintf(event,sizeof(event),"[Event] Job %d %s -> CANCELLED (requested by %s).\n",id,from,user);
         push_event(owner,event);
+        dependency_on_job_failed_or_cancelled(id); // jobs waiting on it get cancelled too,needs both locks let go first
         resp.ok=1;
         snprintf(resp.message,sizeof(resp.message),"Job %d cancelled",id);
     }
@@ -229,18 +230,33 @@ void handle_cancel(int fd,void *payload,uint32_t len){
     send_packet(fd,MSG_CANCEL_RESP,&resp,sizeof(resp));
 }
 
-// crons: sends the template list,empty till phase 2
+// crons: sends every active template,from every user
 void handle_crons(int fd){
     struct cron_list_resp_payload resp; // about 11 KB,fine on a thread's 512 KB stack
-    cron_get_list(&resp); // fills it,count 0 for now
+    cron_get_list(&resp); // zeroes it and fills it under cron_lock
     send_packet(fd,MSG_CRON_LIST_RESP,&resp,sizeof(resp));
 }
 
-// cancel-cron <id>: not done yet,always says so
+// cancel-cron <id>: only its owner can stop it,copies already made are left alone
 void handle_cancel_cron(int fd,void *payload,uint32_t len){
-    (void)payload;
-    (void)len;
-    struct cron_cancel_resp_payload resp={0}; // ok stays 0
-    snprintf(resp.message,sizeof(resp.message),"Cron not implemented");
+    if(len<sizeof(struct cron_cancel_req_payload)) return;
+
+    struct cron_cancel_req_payload *req=payload;
+    int id=req->cron_id;
+    char user[32];
+    find_username(fd,user);
+
+    struct cron_cancel_resp_payload resp={0}; // ok stays 0 unless it worked
+    int rc=cron_cancel_template(id,user);
+    if(rc==0){
+        resp.ok=1;
+        snprintf(resp.message,sizeof(resp.message),"Cron %d cancelled",id);
+    }
+    else if(rc==-2){
+        snprintf(resp.message,sizeof(resp.message),"Permission denied: cron %d belongs to another user",id);
+    }
+    else{
+        snprintf(resp.message,sizeof(resp.message),"Cron %d does not exist or is already cancelled",id);
+    }
     send_packet(fd,MSG_CRON_CANCEL_RESP,&resp,sizeof(resp));
 }

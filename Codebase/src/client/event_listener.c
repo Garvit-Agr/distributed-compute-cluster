@@ -18,8 +18,16 @@ static void show_packet(struct msg_header *hdr, void *payload) {
     if (hdr->type==MSG_JOB_SUBMIT_ACK && hdr->payload_len>=sizeof(struct submit_ack_payload)) {
         struct submit_ack_payload *p=payload;
         if (p->status==QUEUE_FULL) printf("[Client] Queue is full, job not submitted.\n");
+        else if (p->status==DEP_NOT_FOUND) printf("[Client] Submit rejected: a dependency job or group does not exist.\n");
+        else if (p->status==-1) printf("[Client] Cron table is full (%d templates), job not submitted.\n", MAX_CRON_TEMPLATES);
+        else if (p->status!=0) printf("[Client] Job not submitted (error %d).\n", p->status);
+        else if (p->cron_id>0) { // -every gives a template,its copies show up as events
+            printf("[Client] Recurring job registered.\n");
+            printf("[Client] Template ID assigned: %d\n", p->cron_id);
+        }
         else {
-            printf("[Client] Job submitted.\n");
+            if (p->waiting_on>0) printf("[Client] Job submitted (WAITING on Job %d).\n", p->waiting_on);
+            else printf("[Client] Job submitted.\n");
             printf("[Client] Job ID assigned: %d\n", p->job_id);
         }
     }
@@ -27,6 +35,11 @@ static void show_packet(struct msg_header *hdr, void *payload) {
     else if (hdr->type==MSG_CANCEL_RESP && hdr->payload_len>=sizeof(struct cancel_resp_payload)) {
         struct cancel_resp_payload *p=payload;
         printf("[Client] %.*s\n", (int)sizeof(p->message), p->message); // the scheduler's own text, like "Job 9 does not exist"
+    }
+    else if (hdr->type==MSG_CRON_LIST_RESP && hdr->payload_len>=sizeof(struct cron_list_resp_payload)) print_cron_table(payload);
+    else if (hdr->type==MSG_CRON_CANCEL_RESP && hdr->payload_len>=sizeof(struct cron_cancel_resp_payload)) {
+        struct cron_cancel_resp_payload *p=payload;
+        printf("[Client] %.*s\n", (int)sizeof(p->message), p->message); // "Cron 1 cancelled" or why it wasn't
     }
     else if (hdr->type==MSG_NODES_RESP || hdr->type==MSG_EVENT_PUSH) {
         if (payload) { // the scheduler's text already ends with a newline, add one only if it forgot
