@@ -260,3 +260,13 @@ void handle_cancel_cron(int fd,void *payload,uint32_t len){
     }
     send_packet(fd,MSG_CRON_CANCEL_RESP,&resp,sizeof(resp));
 }
+
+// migrate <id>: stub until phase 2,always says no
+void handle_migrate(int fd,void *payload,uint32_t len){
+    (void)payload;
+    (void)len;
+    struct migrate_resp_payload resp={0}; // worker_id,ckpt_num and the rest of message stay 0
+    resp.ok=0;
+    snprintf(resp.message,sizeof(resp.message),"not implemented");
+    send_packet(fd,MSG_MIGRATE_RESP,&resp,sizeof(resp));
+}
