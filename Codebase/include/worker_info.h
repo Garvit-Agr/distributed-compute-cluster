@@ -82,6 +82,9 @@ void rescue_dead_worker_jobs(int worker_id);
 // least busy ALIVE worker that fits, returns how many fit, runner_up is set if more than 1
 int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up);
 
+// same order as M3,skips exclude_worker_id (>0) unless it's the only one that fits
+int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha256_hex,int exclude_worker_id,struct worker_node *best,struct worker_node *runner_up);
+
 // cache_tracker.c: which binaries each worker has cached, its own table so cached_shas above stays unused
 void cache_tracker_init(void);
 void cache_tracker_set_worker(int worker_id,char shas[][SHA_HEX_LEN],int n); // on register, replaces the list

@@ -51,6 +51,11 @@
 // submit ack status when a dependency job or group doesn't exist
 #define DEP_NOT_FOUND -3
 
+// checkpoints and migration
+#define CHECKPOINT_POLL_MS 500 // worker checks the state file this often
+#define MIGRATE_GRACE_SEC 2 // SIGTERM,then SIGKILL this many seconds later
+#define MAX_CHECKPOINT_BYTES (256*1024) // biggest checkpoint we accept
+
 // timestamped [HH:MM:SS] [TAG] logger
 void log_line(const char *tag, const char *fmt, ...);
 

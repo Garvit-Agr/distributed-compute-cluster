@@ -57,7 +57,11 @@ typedef enum {
     MSG_CRON_LIST_RESP, // scheduler -> client: answer to MSG_CRON_LIST
     MSG_CRON_CANCEL_RESP, // scheduler -> client: answer to MSG_CRON_CANCEL
     MSG_PREEMPT_KILL, // scheduler -> worker: cancel_payload,kill it to make room
-    MSG_CACHE_EVICT_NOTIFY // worker -> scheduler: cache_evict_payload
+    MSG_CACHE_EVICT_NOTIFY, // worker -> scheduler: cache_evict_payload
+
+    // milestone 4
+    MSG_MIGRATE_RESP, // scheduler -> client: answer to MSG_MIGRATE
+    MSG_CHECKPOINT_RESTORE // scheduler -> worker: checkpoint_payload,sent before MSG_JOB_ASSIGN
 } msg_type_t;
 
 // fixed header sent before every payload
@@ -134,6 +138,7 @@ struct job_complete_payload {
     uint64_t page_faults;
     uint64_t cpu_time_ms;
     char reason[128]; // plain English diagnosis,empty on success
+    int32_t was_migrated; // 1 if the worker stopped it for MSG_MIGRATE
 };
 
 // client -> scheduler and scheduler -> worker: job to cancel
@@ -175,6 +180,9 @@ struct status_resp_payload {
     uint64_t page_faults;
     uint64_t cpu_time_ms;
     char fail_reason[128];
+    int32_t ckpt_num; // 0 if no checkpoint yet
+    uint32_t ckpt_size; // bytes in the latest checkpoint
+    int32_t ckpt_age_sec; // seconds since it came in,-1 if none
 };
 
 // client -> scheduler: follow is 1 for logs -f
@@ -251,6 +259,26 @@ struct cron_cancel_req_payload {
 struct cron_cancel_resp_payload {
     int32_t ok; // 1 cancelled,0 error
     char message[128];
+};
+
+// client -> scheduler and scheduler -> worker (MSG_MIGRATE): job to move
+struct migrate_req_payload {
+    int32_t job_id;
+};
+
+// scheduler -> client: answer to migrate
+struct migrate_resp_payload {
+    int32_t ok; // 1 accepted,0 error
+    int32_t worker_id; // worker the job is leaving
+    int32_t ckpt_num; // latest checkpoint,0 if none yet
+    char message[128]; // error text when ok is 0
+};
+
+// MSG_CHECKPOINT and MSG_CHECKPOINT_RESTORE,data_len state file bytes follow
+struct checkpoint_payload {
+    int32_t job_id;
+    int32_t ckpt_num; // 0 from the worker,the stored number on restore
+    uint32_t data_len;
 };
 
 // send/recv exactly len bytes,0 on success,-1 on error
