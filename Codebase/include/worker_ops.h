@@ -22,7 +22,7 @@ int start_log_streamer(int job_id, int scheduler_fd, const char *log_file_path);
 void stop_and_flush_log_streamer(int job_id, int scheduler_fd, const char *log_file_path);
 
 // why the worker itself killed a job, so diagnosis can say the real reason
-enum kill_reason { KILL_NONE, KILL_TIMEOUT, KILL_CANCELLED, KILL_MEMORY, KILL_PREEMPTED };
+enum kill_reason { KILL_NONE, KILL_TIMEOUT, KILL_CANCELLED, KILL_MEMORY, KILL_PREEMPTED, KILL_MIGRATED };
 
 // telemetry.c: worker cpu load 0-100, and a running job's ram (MB), page faults, cpu time (ms); 0 ok, -1 gone
 double get_worker_cpu_load_pct(int total_cores);
@@ -41,6 +41,15 @@ int cancel_running_job(int job_id);
 
 // process_exec.c: SIGKILL for MSG_PREEMPT_KILL with KILL_PREEMPTED, -1 if not running here
 int preempt_running_job(int job_id);
+
+// process_exec.c: SIGTERM now, SIGKILL after MIGRATE_GRACE_SEC, KILL_MIGRATED; -1 if not running here
+int migrate_running_job(int job_id);
+
+// checkpoint.c: restored checkpoint and the 500 ms state file poller
+int checkpoint_stage_for_job(int job_id,const void *data,uint32_t len); // writes /tmp/osn_job_<id>/checkpoint/state, 0 ok
+void checkpoint_discard_staged(int job_id); // job never started: delete the staged folder
+int start_checkpoint_poller(int job_id,int sched_fd,const char *ckpt_dir);
+void stop_and_flush_checkpoint_poller(int job_id,int sched_fd,const char *ckpt_dir); // final check and send before MSG_JOB_COMPLETE
 
 // cache.c: LRU cache of binaries in OSN_CACHE_DIR (or cache/), limit OSN_CACHE_SIZE_MB
 void worker_cache_init(void); // scans cache/ and hashes every file
