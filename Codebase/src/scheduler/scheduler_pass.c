@@ -10,7 +10,6 @@ pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 // from worker_table.c
 int worker_total_cores(void);
 int worker_get_alive(int worker_id,struct worker_node *out);
-int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up);
 
 // last quota skip we logged,so the same pair isn't logged every second
 unsigned int last_skipped=0;
@@ -231,8 +230,8 @@ void run_scheduling_pass(sched_algo_t algo){
             }
         }
 
-        // match and choose: the least busy worker with room,then reserve its resources
-        int fits=worker_choose_best_sha(job->req_cores,job->req_ram_mb,job->req_gpus,job->sha256_hex,&worker,&other);
+        // match and choose: the least busy worker with room (not the one it migrated off),then reserve its resources
+        int fits=worker_choose_best_ex(job->req_cores,job->req_ram_mb,job->req_gpus,job->sha256_hex,job->migrated_from,&worker,&other);
         int found=-1;
         if(fits>0){
             found=worker_allocate_resources(worker.worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
@@ -243,6 +242,7 @@ void run_scheduling_pass(sched_algo_t algo){
             queue_remove(job->job_id);
             job->assigned_worker_id=worker.worker_id;
             job_table_update_state(job->job_id,JOB_RUNNING);
+            job->migrated_from=0; // it has a new worker,nothing to skip next time
             // log why this worker,before sending (sending marks the binary as cached)
             unsigned int id=job->job_id;
             int w=worker.worker_id;

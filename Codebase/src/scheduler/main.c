@@ -253,6 +253,18 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     char text[256];
     unsigned int id=job->job_id;
 
+    // stopped for migrate: back to the queue,not a failed attempt,the pass skips the worker it left
+    if(done->was_migrated==1){
+        job->assigned_worker_id=0;
+        job->fail_reason[0]='\0';
+        job_table_update_state(id,JOB_QUEUED);
+        queue_requeue(id);
+        log_line("SCHEDULER","Job %u RUNNING -> QUEUED (migrated off Worker %d)",id,worker_id);
+        sprintf(text,"[Event] Job %u stopped on Worker %d and moved back to QUEUED.\n",id,worker_id);
+        push_event(job->owner,text);
+        return;
+    }
+
     // killed to make room for a priority 1 job: back to the queue,not a failed attempt
     if(done->was_preempted==1){
         job->assigned_worker_id=0;

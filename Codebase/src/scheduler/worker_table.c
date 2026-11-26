@@ -165,8 +165,7 @@ int worker_format_nodes_table(char *buf,size_t len)
 
     pthread_mutex_lock(&table_lock);
 
-    n = snprintf(buf, len, "--- Cluster Status ---\n%-6s %-10s %-20s %-20s %-16s %s\n",
-                 "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
+    n = snprintf(buf, len, "--- Cluster Status ---\n%-6s %-10s %-20s %-20s %-16s %s\n","ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
     if (n > 0)
         offset += n;
 
@@ -380,13 +379,16 @@ int less_busy(struct worker_node *a,struct worker_node *b,const char *sha){
     return 0;
 }
 
-// best ALIVE worker with room for the job,runner_up is the next best,returns how many had room
-int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up){
+// best ALIVE worker with room for the job,skips exclude_worker_id (>0),runner_up is the next best,returns how many had room
+int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha,int exclude_worker_id,struct worker_node *best,struct worker_node *runner_up){
     int count=0;
     pthread_mutex_lock(&table_lock);
     for(int i=0;i<MAX_WORKERS;i++){
         struct worker_node *w=&cluster[i];
         if(w->worker_id==0 || w->state!=WORKER_ALIVE){
+            continue;
+        }
+        if(w->worker_id==exclude_worker_id){
             continue;
         }
         if(w->free_cores<cores || w->free_ram_mb<ram_mb || w->free_gpus<gpus){
@@ -405,16 +407,20 @@ int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct 
         }
     }
     pthread_mutex_unlock(&table_lock);
+
+    // no other worker has room,so the job may go back to the one it left
+    if(count==0 && exclude_worker_id>0){
+        return worker_choose_best_ex(cores,ram_mb,gpus,sha,0,best,runner_up);
+    }
     return count;
+}
+
+// same without skipping any worker
+int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up){
+    return worker_choose_best_ex(cores,ram_mb,gpus,sha,0,best,runner_up);
 }
 
 // same without a binary,used when no hash is known
 int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
     return worker_choose_best_sha(cores,ram_mb,gpus,"",best,runner_up);
-}
-
-// skips the worker a job is migrating off,stub for now: doesn't skip anyone yet
-int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha256_hex,int exclude_worker_id,struct worker_node *best,struct worker_node *runner_up){
-    (void)exclude_worker_id;
-    return worker_choose_best_sha(cores,ram_mb,gpus,sha256_hex,best,runner_up);
 }
