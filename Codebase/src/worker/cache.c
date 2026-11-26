@@ -1,5 +1,6 @@
 #include<dirent.h>
 #include<errno.h>
+#include<fcntl.h>
 #include<pthread.h>
 #include<stdint.h>
 #include<stdio.h>
@@ -217,6 +218,8 @@ static int copy_file_atomic(const char *src_path,const char *tmp_path,const char
         fclose(in_fp);
         return -1;
     }
+    // jobs forked while we copy must not inherit this file
+    fcntl(fileno(out_fp),F_SETFD,FD_CLOEXEC);
 
     unsigned char buf[8192];
     uint64_t written=0;

@@ -22,6 +22,9 @@ char worker_tag[32] = "WORKER";
 #define MAX_ACTIVE_JOBS 64
 pid_t active_pids[MAX_ACTIVE_JOBS];
 pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// writing a job binary takes it for write, fork takes it for read, so no job is forked while a binary is open (ETXTBSY)
+pthread_rwlock_t spawn_lock=PTHREAD_RWLOCK_INITIALIZER;
 static int running_job_threads = 0;
 
 // called from process_exec.c right after fork / after waitpid
@@ -156,7 +159,7 @@ static int copy_cached_binary(const char *src,const char *dst){
     }
     // an old copy may still be running, unlink so we write a fresh file
     unlink(dst);
-    int out=open(dst,O_WRONLY|O_CREAT|O_TRUNC,0755);
+    int out=open(dst,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0755);
     if(out<0){
         close(in);
         return -1;
@@ -237,7 +240,10 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
                 return;
             }
             a->pinned=1;
-            if(copy_cached_binary(cache_path,a->bin_path)<0){
+            pthread_rwlock_wrlock(&spawn_lock);
+            int copied=copy_cached_binary(cache_path,a->bin_path);
+            pthread_rwlock_unlock(&spawn_lock);
+            if(copied<0){
                 char why[96];
                 snprintf(why,sizeof(why),"could not copy the cached binary: %s",strerror(errno));
                 worker_cache_unpin(a->job.sha256_hex);
@@ -257,18 +263,22 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
             // an old copy may still be running (rescued job, same machine), unlink so we write a fresh file
             unlink(a->bin_path);
 
-            int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC,0755);
-            if(fd<0 || write_all(fd,payload+sizeof(a->job),a->job.binary_size)<0){
+            // no fork while the binary is open, O_CLOEXEC as a second guard
+            pthread_rwlock_wrlock(&spawn_lock);
+            int fd=open(a->bin_path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0755);
+            int written=(fd<0) ? -1 : write_all(fd,payload+sizeof(a->job),a->job.binary_size);
+            int saved_errno=errno;
+            if(fd>=0){
+                close(fd);
+            }
+            pthread_rwlock_unlock(&spawn_lock);
+            if(fd<0 || written<0){
                 char why[96];
-                snprintf(why,sizeof(why),"could not save the binary: %s",strerror(errno));
-                if(fd>=0){
-                    close(fd);
-                }
+                snprintf(why,sizeof(why),"could not save the binary: %s",strerror(saved_errno));
                 report_assign_failure(sched_fd,a->job.job_id,why);
                 free(a);
                 return;
             }
-            close(fd);
 
             // keep a copy in cache/ for next time (may evict old ones), then pin it while the job runs
             if(a->job.sha256_hex[0]!='\0' && worker_cache_store(a->job.sha256_hex,name,a->bin_path,sched_fd)==0){

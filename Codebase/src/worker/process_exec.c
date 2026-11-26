@@ -20,6 +20,9 @@ extern char worker_tag[];
 void track_pid(pid_t pid);
 void untrack_pid(pid_t pid);
 
+// from main.c, held for write while a job binary is being written
+extern pthread_rwlock_t spawn_lock;
+
 // one running job, its latest numbers and why we killed it (if we did)
 struct active_job{
     int active;
@@ -66,7 +69,12 @@ static void active_job_remove(int job_id,struct active_job *out){
 
 // fork the job, child locks itself down then becomes the program
 pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_path){
+    // read lock: forks run together, but never while a binary is open for writing
+    pthread_rwlock_rdlock(&spawn_lock);
     pid_t pid=fork();
+    if(pid!=0){
+        pthread_rwlock_unlock(&spawn_lock);
+    }
     if(pid<0){
         return -1;
     }
