@@ -19,6 +19,7 @@ void handle_user_command(const char *cmd_line, int server_fd);
 struct job_submit_payload;
 struct status_resp_payload;
 struct cron_list_resp_payload;
+struct migrate_resp_payload;
 
 // fills out from "submit <binary> -cores n -ram MB -time s -prio 1-3 [-gpu n] [-depends-on 1,g3] [-group n] [-preemptible] [-every s]"
 // 0 ok, -1 bad input, -2 -every with -depends-on
@@ -29,5 +30,8 @@ void print_status_reply(const struct status_resp_payload *r);
 
 // prints the crons reply as [CRON TABLE] ID | Interval | Runs | Owner | Command
 void print_cron_table(const struct cron_list_resp_payload *r);
+
+// prints the migrate reply, job_id comes from the request since the reply doesn't carry it
+void print_migrate_reply(const struct migrate_resp_payload *r, int job_id);
 
 #endif

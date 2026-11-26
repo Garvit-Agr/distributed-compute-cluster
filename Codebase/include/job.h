@@ -71,11 +71,9 @@ typedef struct job_t {
     int cron_template_id; // which template, 0 if none
     char sha256_hex[SHA_HEX_LEN]; // hash of the binary, filled on register, "" for PATH commands
 
-    // M4, the checkpoint bytes live with the scheduler, only their info sits here
+    // M4, checkpoints live in checkpoint_store.c, not here
     uint32_t migrated_from; // worker to skip on the next pick, 0 if none
-    uint32_t ckpt_num; // id of the latest checkpoint, 0 if none yet
-    uint32_t ckpt_len; // its size in bytes
-    time_t ckpt_time; // when it came in, for its age in status
+    int migrate_requested; // 1 between MSG_MIGRATE and the worker's MSG_JOB_COMPLETE
 } job_t;
 
 void queue_init(void);
@@ -124,5 +122,15 @@ void cron_get_list(struct cron_list_resp_payload *resp);
 // client_requests.c, crons and cancel-cron
 void handle_crons(int fd);
 void handle_cancel_cron(int fd, void *payload, uint32_t len);
+
+// checkpoint_store.c, latest checkpoint of each job, kept in memory
+void checkpoint_store_init(void);
+int checkpoint_store_save(unsigned int job_id, const void *data, uint32_t len); // new ckpt_num (>0), -1 error
+int checkpoint_store_get(unsigned int job_id, void **out_buf, uint32_t *out_len, int *out_num); // 1 found (caller frees *out_buf), 0 none
+void checkpoint_store_meta(unsigned int job_id, int *out_num, uint32_t *out_size, int *out_age_sec); // 0, 0, -1 if none
+void checkpoint_store_free(unsigned int job_id); // terminal state: free the bytes, keep the metadata for status
+
+// client_requests.c, migrate
+void handle_migrate(int fd, void *payload, uint32_t len);
 
 #endif
