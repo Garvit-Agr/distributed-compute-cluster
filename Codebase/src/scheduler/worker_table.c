@@ -412,3 +412,9 @@ int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct 
 int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
     return worker_choose_best_sha(cores,ram_mb,gpus,"",best,runner_up);
 }
+
+// skips the worker a job is migrating off,stub for now: doesn't skip anyone yet
+int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha256_hex,int exclude_worker_id,struct worker_node *best,struct worker_node *runner_up){
+    (void)exclude_worker_id;
+    return worker_choose_best_sha(cores,ram_mb,gpus,sha256_hex,best,runner_up);
+}
