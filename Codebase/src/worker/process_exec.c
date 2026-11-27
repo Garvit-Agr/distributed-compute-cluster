@@ -347,3 +347,9 @@ int preempt_running_job(int job_id){
     pthread_mutex_unlock(&active_jobs_lock);
     return -1;
 }
+
+// stub: MSG_MIGRATE soft stop comes in phase 2, -1 means not running here
+int migrate_running_job(int job_id){
+    (void)job_id;
+    return -1;
+}
