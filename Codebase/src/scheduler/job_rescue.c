@@ -29,6 +29,7 @@ void rescue_job(job_t *job){
         log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
         sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
         push_event(job->owner,text);
+        checkpoint_store_free(id);
         dependency_on_job_failed_or_cancelled(id);
         return;
     }
@@ -45,6 +46,7 @@ void rescue_job(job_t *job){
     else{
         job_table_update_state(id,JOB_FAILED_PERMANENT);
         log_line("SCHEDULER","Job %u RUNNING -> LOST -> FAILED_PERMANENT",id);
+        checkpoint_store_free(id);
         sprintf(text,"[Event] Job %u FAILED_PERMANENT (worker failed %d times).\n",id,MAX_RETRIES);
     }
     push_event(job->owner,text);

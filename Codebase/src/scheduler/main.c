@@ -224,6 +224,25 @@ void handle_cache_missing(int worker_id,void *payload,uint32_t len){
     }
 }
 
+// a worker sent a new checkpoint of a job running on it,keep it in the store
+void handle_checkpoint(int worker_id,void *payload,uint32_t len){
+    if(len<sizeof(struct checkpoint_payload)){
+        return;
+    }
+    struct checkpoint_payload *p=payload;
+    if(p->data_len>MAX_CHECKPOINT_BYTES || len<sizeof(struct checkpoint_payload)+p->data_len){
+        return;
+    }
+    job_t *job=job_table_lookup(p->job_id);
+    if(job==NULL || (int)job->assigned_worker_id!=worker_id){
+        return;
+    }
+    int num=checkpoint_store_save(p->job_id,(char *)payload+sizeof(struct checkpoint_payload),p->data_len);
+    if(num>0){
+        log_line("SCHEDULER","Job %d: saved checkpoint #%d (%u bytes) from Worker %d",p->job_id,num,p->data_len,worker_id);
+    }
+}
+
 // a job ended on a worker,saves how it ended and frees the worker's resources
 void handle_job_complete(int worker_id,void *payload,uint32_t len){
     if(len<sizeof(struct job_complete_payload)){
@@ -249,6 +268,7 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
 
     // the resources go back exactly once,here
     worker_release_resources(worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
+    job->migrate_requested=0; // a job that ended on its own before the migrate is just finished
 
     char text[256];
     unsigned int id=job->job_id;
@@ -260,7 +280,16 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         job_table_update_state(id,JOB_QUEUED);
         queue_requeue(id);
         log_line("SCHEDULER","Job %u RUNNING -> QUEUED (migrated off Worker %d)",id,worker_id);
-        sprintf(text,"[Event] Job %u stopped on Worker %d and moved back to QUEUED.\n",id,worker_id);
+        int num=0;
+        uint32_t size=0;
+        int age=0;
+        checkpoint_store_meta(id,&num,&size,&age);
+        if(num>0){
+            sprintf(text,"[Event] Job %u stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.\n",id,worker_id,num);
+        }
+        else{
+            sprintf(text,"[Event] Job %u stopped on Worker %d and moved back to QUEUED; no checkpoint saved.\n",id,worker_id);
+        }
         push_event(job->owner,text);
         return;
     }
@@ -296,6 +325,7 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         sprintf(text,"[Event] Job %u FAILED. Reason: %s\n",id,job->fail_reason);
     }
     push_event(job->owner,text);
+    checkpoint_store_free(id); // the job is over,its checkpoint bytes aren't needed
 
     // jobs waiting on this one move on,or get cancelled if it didn't complete
     if(job->state==JOB_COMPLETED){
@@ -370,6 +400,12 @@ void *handle_connection(void *arg){
         else if(hdr.type==MSG_CRON_CANCEL){
             handle_cancel_cron(fd,payload,hdr.payload_len);
         }
+        else if(hdr.type==MSG_MIGRATE){
+            handle_migrate(fd,payload,hdr.payload_len);
+        }
+        else if(hdr.type==MSG_CHECKPOINT){
+            handle_checkpoint(worker_id,payload,hdr.payload_len);
+        }
         free(payload);
     }
 
@@ -412,6 +448,7 @@ int main(int argc,char *argv[]){
     cache_tracker_init();
     dependency_mgr_init();
     cron_manager_init();
+    checkpoint_store_init();
     start_heartbeat_monitor();
 
     int listen_fd=open_listen_socket(tcp_port);

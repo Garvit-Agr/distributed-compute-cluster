@@ -79,6 +79,29 @@ void send_job_assign(job_t *job,int worker_id){
     free(bin);
 }
 
+// sends the job's latest checkpoint to its new worker,nothing if it has none
+void send_checkpoint(job_t *job,int worker_id){
+    void *data=NULL;
+    uint32_t len=0;
+    int num=0;
+    if(checkpoint_store_get(job->job_id,&data,&len,&num)==0){
+        return;
+    }
+    struct checkpoint_payload head={0};
+    head.job_id=job->job_id;
+    head.ckpt_num=num;
+    head.data_len=len;
+
+    // header first,then the state file bytes
+    char *packet=malloc(sizeof(head)+len);
+    memcpy(packet,&head,sizeof(head));
+    memcpy(packet+sizeof(head),data,len);
+    worker_send(worker_id,MSG_CHECKPOINT_RESTORE,packet,sizeof(head)+len);
+    log_line("SCHEDULER","Job %u: sent checkpoint #%d (%u bytes) -> Worker %d",job->job_id,num,len,worker_id);
+    free(packet);
+    free(data);
+}
+
 // priority after aging,goes 1 better every AGING_INTERVAL_SEC queued,never below 1
 int effective_priority(job_t *job,time_t now){
     int waited=(now-job->queue_enter_time)/AGING_INTERVAL_SEC;
@@ -243,6 +266,7 @@ void run_scheduling_pass(sched_algo_t algo){
             job->assigned_worker_id=worker.worker_id;
             job_table_update_state(job->job_id,JOB_RUNNING);
             job->migrated_from=0; // it has a new worker,nothing to skip next time
+            job->migrate_requested=0;
             // log why this worker,before sending (sending marks the binary as cached)
             unsigned int id=job->job_id;
             int w=worker.worker_id;
@@ -266,6 +290,8 @@ void run_scheduling_pass(sched_algo_t algo){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: %d vs %d running jobs)",id,w,other.worker_id,worker.running_jobs_count,other.running_jobs_count);
             }
 
+            // the checkpoint goes before the job,so it's ready when the job starts
+            send_checkpoint(job,w);
             send_job_assign(job,w);
 
             // tell the owner it started,a retried job also shows its attempt
