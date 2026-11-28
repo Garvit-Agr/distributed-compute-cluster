@@ -132,6 +132,8 @@ static void report_assign_failure(int sched_fd,int job_id,const char *why){
     done.exit_code=-1;
     snprintf(done.reason,sizeof(done.reason),"Worker could not start the job (%s)",why);
     log_line("ERROR","Job %d Failed. Diagnosis: %s",job_id,done.reason);
+    // never started: drop the folder and any staged checkpoint
+    checkpoint_discard_staged(job_id);
     send_packet(sched_fd,MSG_JOB_COMPLETE,&done,sizeof(done));
 }
 
@@ -419,6 +421,39 @@ static void handle_preempt(const void *payload,uint32_t len){
     }
 }
 
+// sent right before MSG_JOB_ASSIGN of a migrated job: write its last checkpoint to disk, no reply
+static void handle_checkpoint_restore(const void *payload,uint32_t len){
+    if(len<sizeof(struct checkpoint_payload)){
+        log_line("ERROR","Bad checkpoint restore packet (%u bytes).",len);
+        return;
+    }
+    const struct checkpoint_payload *c=payload;
+    // the bytes must really be in the packet
+    if((uint64_t)sizeof(*c)+c->data_len>len){
+        log_line("ERROR","Job %d checkpoint restore arrived incomplete.",c->job_id);
+        return;
+    }
+    const uint8_t *data=(const uint8_t *)payload+sizeof(*c);
+    if(checkpoint_stage_for_job(c->job_id,data,c->data_len)==0){
+        log_line(worker_tag,"Staged checkpoint #%d (%u bytes) for Job %d",c->ckpt_num,c->data_len,c->job_id);
+    }else{
+        log_line("ERROR","Job %d could not stage checkpoint #%d: %s",c->job_id,c->ckpt_num,strerror(errno));
+    }
+}
+
+// scheduler is moving a job: SIGTERM now, SIGKILL after the grace, the job thread sends was_migrated
+static void handle_migrate(const void *payload,uint32_t len){
+    if(len<sizeof(struct migrate_req_payload)){
+        return;
+    }
+    const struct migrate_req_payload *m=payload;
+    if(migrate_running_job(m->job_id)==0){
+        log_line(worker_tag,"Job %d migrate received, sent SIGTERM (%d s grace).",m->job_id,MIGRATE_GRACE_SEC);
+    }else{
+        log_line(worker_tag,"Job %d migrate received, but it is not running here or already stopping.",m->job_id);
+    }
+}
+
 int main(int argc, char *argv[])
 {
     int req_cores = 1;
@@ -540,6 +575,10 @@ int main(int argc, char *argv[])
                 handle_cancel(payload,hdr.payload_len);
             }else if(hdr.type==MSG_PREEMPT_KILL){
                 handle_preempt(payload,hdr.payload_len);
+            }else if(hdr.type==MSG_CHECKPOINT_RESTORE){
+                handle_checkpoint_restore(payload,hdr.payload_len);
+            }else if(hdr.type==MSG_MIGRATE){
+                handle_migrate(payload,hdr.payload_len);
             }
             free(payload);
             payload=NULL;
