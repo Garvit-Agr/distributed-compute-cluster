@@ -1,4 +1,6 @@
 #include <unistd.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -41,6 +43,18 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
     if (chdir(dir_path) < 0)
         return -1;
 
+    // checkpoint folder, a restored state file may already be inside
+    char ckpt_dir[64],state_path[64];
+    snprintf(ckpt_dir,sizeof(ckpt_dir),"/tmp/osn_job_%d/checkpoint",job_id);
+    snprintf(state_path,sizeof(state_path),"/tmp/osn_job_%d/checkpoint/state",job_id);
+    if(mkdir(ckpt_dir,0755)!=0 && errno!=EEXIST){
+        return -1;
+    }
+    // the job finds its checkpoint folder through this
+    if(setenv("OSN_CHECKPOINT_DIR",ckpt_dir,1)!=0){
+        return -1;
+    }
+
     // look up the nobody user
     struct passwd *pwd = getpwnam("nobody");
 
@@ -51,6 +65,13 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
         // give folder to nobody, then group before user
         if (chown(dir_path, pwd->pw_uid, pwd->pw_gid) < 0)
             return -1;
+        // nobody must read the restored state and write new ones
+        if(chown(ckpt_dir,pwd->pw_uid,pwd->pw_gid)<0){
+            return -1;
+        }
+        if(chown(state_path,pwd->pw_uid,pwd->pw_gid)<0 && errno!=ENOENT){
+            return -1;
+        }
         if (setgid(pwd->pw_gid) < 0)
             return -1;
         if (setuid(pwd->pw_uid) < 0)
