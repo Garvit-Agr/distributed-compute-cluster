@@ -223,7 +223,7 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         pthread_mutex_unlock(&pass_lock);
 
         if(sent<0) log_line("SCHEDULER","Job %d cancel requested by %s,worker %d unreachable",id,user,worker_id);
-        else log_line("SCHEDULER","Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",id,user);
+        else log_line("SCHEDULER","Job %d cancel requested by %s,kill sent to worker %d",id,user,worker_id); // still RUNNING here,main.c logs the real -> CANCELLED once the worker reports back
 
         resp.ok=1;
         snprintf(resp.message,sizeof(resp.message),"Cancel sent for job %d",id);
