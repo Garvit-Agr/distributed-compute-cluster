@@ -63,6 +63,5 @@ void worker_cache_unpin(const char *sha256_hex);
 
 // sha256.c (src/common, scheduler uses it too): 64 hex chars + '\0', 0 ok, -1 error
 int compute_file_sha256(const char *path,char *out_hex);
-int compute_buffer_sha256(const void *buf,size_t len,char *out_hex);
 
 #endif

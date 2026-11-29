@@ -141,23 +141,6 @@ static void format_digest_hex(const uint8_t digest[32],char *out_hex){
     out_hex[64]='\0';
 }
 
-// hash of a memory buffer, 0 ok, -1 bad args
-int compute_buffer_sha256(const void *buf,size_t len,char *out_hex){
-    if(out_hex==NULL || (buf==NULL && len>0)){
-        return -1;
-    }
-    struct sha256_ctx ctx;
-    uint8_t digest[32];
-
-    sha256_init(&ctx);
-    if(len>0){
-        sha256_update(&ctx,(const uint8_t *)buf,len);
-    }
-    sha256_final(&ctx,digest);
-    format_digest_hex(digest,out_hex);
-    return 0;
-}
-
 // hash of a file read in 4 KB chunks, 0 ok, -1 can't open or read
 int compute_file_sha256(const char *path,char *out_hex){
     if(path==NULL || out_hex==NULL){

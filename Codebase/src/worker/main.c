@@ -56,6 +56,8 @@ static int connect_to_scheduler(const char *ip, int port)
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+    // jobs must not inherit the scheduler connection
+    fcntl(fd,F_SETFD,FD_CLOEXEC);
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
