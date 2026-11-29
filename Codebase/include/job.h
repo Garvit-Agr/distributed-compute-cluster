@@ -101,7 +101,6 @@ void handle_cancel(int fd, void *payload, uint32_t len);
 // log_buffer.c
 int job_append_log_chunk(unsigned int job_id, const char *data, uint32_t len); // 0 ok, -1 no such job
 int job_copy_log(unsigned int job_id, char *out); // copies the stored output oldest first, returns bytes copied
-void log_buffer_job_finished(unsigned int job_id); // sends eof to every follower
 
 // defined in protocol.h
 struct job_submit_payload;

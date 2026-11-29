@@ -187,6 +187,12 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         pthread_mutex_unlock(&pass_lock);
         snprintf(resp.message,sizeof(resp.message),"Job %d does not exist",id);
     }
+    else if(strcmp(job->owner,user)!=0){
+        // only the owner can cancel,same rule as cancel-cron
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+        snprintf(resp.message,sizeof(resp.message),"Permission denied: job %d belongs to another user",id);
+    }
     else if(job->state==JOB_QUEUED || job->state==JOB_WAITING){
         const char *from=job->state==JOB_QUEUED ? "QUEUED" : "WAITING";
         queue_remove(id); // -1 just means it wasn't in the queue,a waiting job isn't

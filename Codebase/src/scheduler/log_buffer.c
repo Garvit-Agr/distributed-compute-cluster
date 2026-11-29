@@ -78,8 +78,3 @@ int job_copy_log(unsigned int job_id,char *out){
     pthread_mutex_unlock(&job_table_lock);
     return log_len;
 }
-
-// empty for now,main.c sends the eof itself
-void log_buffer_job_finished(unsigned int job_id){
-    (void)job_id;
-}
