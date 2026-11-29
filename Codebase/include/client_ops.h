@@ -22,8 +22,8 @@ void pending_clear(struct pending_ids *q);
 void die(char *msg);
 
 // prints [Event] lines as they come, even while the user sits at client>
-// if the scheduler drops it finds it again, logs in as username and stores the new socket in *fd_ptr
-void start_event_listener_thread(volatile int *fd_ptr, const char *username, int discovery_port);
+// if the scheduler drops it finds it again (discovery, else fallback_ip:fallback_port), logs in as username and stores the new socket in *fd_ptr
+void start_event_listener_thread(volatile int *fd_ptr, const char *username, int discovery_port, const char *fallback_ip, int fallback_port);
 
 void handle_user_command(const char *cmd_line, int server_fd);
 

@@ -60,6 +60,9 @@ int main(int argc, char **argv) {
         else die("usage: ./client [<scheduler_ip> <scheduler_port>] [-user <username>] [-discovery-port <port>]");
     }
 
+    char *fallback_ip=ip; // kept for reconnects, ip gets replaced if discovery finds the scheduler
+    int fallback_port=port;
+
     // discovery first, the command line address only if every ping got no answer
     char found[INET_ADDRSTRLEN];
     int fport;
@@ -103,7 +106,7 @@ int main(int argc, char **argv) {
     strncpy(lp.username, name, sizeof(lp.username)-1); // memset left a 0 at the end already
     if (send_packet(fd, MSG_CLIENT_LOGIN, &lp, sizeof(lp))<0) die("client: login send failed");
     printf("Logged in as %s.\n", name);
-    start_event_listener_thread(&fd, name, dport);
+    start_event_listener_thread(&fd, name, dport, fallback_ip, fallback_port);
 
     // one command per line till stdin ends (ctrl+d)
     char line[512];

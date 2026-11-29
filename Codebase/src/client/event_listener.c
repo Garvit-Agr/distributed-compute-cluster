@@ -97,6 +97,8 @@ struct listener_ctx {
     volatile int *fd_ptr; // main's socket variable, we swap in the new fd after a reconnect
     char username[64];
     int discovery_port;
+    char fallback_ip[64]; // the <ip> <port> from the command line, "" and 0 if none were given
+    int fallback_port;
 };
 
 // finds the scheduler again, connects and logs in again, keeps trying till it works
@@ -106,12 +108,20 @@ static void reconnect_to_scheduler(struct listener_ctx *ctx) {
     pending_clear(&logs_pending); // replies to the old connection's requests are never coming
     pending_clear(&migrate_pending);
 
+    int said_fallback=0;
     while (1) {
-        char ip[INET_ADDRSTRLEN];
+        char ip[64];
         int port;
-        if (udp_discover_scheduler(ctx->discovery_port, ip, &port)<0) { // no answer yet, wait so we don't spam the network
-            sleep(2);
-            continue;
+        if (udp_discover_scheduler(ctx->discovery_port, ip, &port)<0) {
+            if (!ctx->fallback_ip[0] || ctx->fallback_port<=0) { // nothing else to try, wait so we don't spam the network
+                sleep(2);
+                continue;
+            }
+            // same as startup, the command line address once discovery gets no answer
+            if (!said_fallback) printf("[Client] No discovery reply, using fallback %s:%d\n", ctx->fallback_ip, ctx->fallback_port);
+            said_fallback=1; // print it once, not every retry
+            snprintf(ip, sizeof(ip), "%s", ctx->fallback_ip);
+            port=ctx->fallback_port;
         }
 
         struct sockaddr_in addr;
@@ -165,12 +175,14 @@ static void *listener_main(void *arg) {
 }
 
 // starts the reader thread, it lives as long as the client does
-void start_event_listener_thread(volatile int *fd_ptr, const char *username, int discovery_port) {
+void start_event_listener_thread(volatile int *fd_ptr, const char *username, int discovery_port, const char *fallback_ip, int fallback_port) {
     struct listener_ctx *ctx=calloc(1, sizeof(*ctx)); // our arguments die when we return, so the thread gets its own copy, calloc zeroes it
     if (!ctx) die("malloc failed");
     ctx->fd_ptr=fd_ptr;
     strncpy(ctx->username, username, sizeof(ctx->username)-1);
     ctx->discovery_port=discovery_port;
+    if (fallback_ip) snprintf(ctx->fallback_ip, sizeof(ctx->fallback_ip), "%s", fallback_ip); // calloc left it "" otherwise
+    ctx->fallback_port=fallback_port;
 
     pthread_t tid;
     if (pthread_create(&tid, NULL, listener_main, ctx)) die("pthread_create failed");
