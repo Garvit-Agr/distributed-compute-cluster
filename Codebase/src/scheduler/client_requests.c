@@ -117,6 +117,10 @@ void handle_status(int fd,void *payload,uint32_t len){
         strcpy(resp.fail_reason,job->fail_reason);
     }
     pthread_mutex_unlock(&job_table_lock);
+    if(resp.found==1){
+        // 0,0,-1 when there's no checkpoint,the client leaves the line out then
+        checkpoint_store_meta(resp.job_id,&resp.ckpt_num,&resp.ckpt_size,&resp.ckpt_age_sec);
+    }
     send_packet(fd,MSG_STATUS_RESP,&resp,sizeof(resp));
 }
 
@@ -195,6 +199,7 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         log_line("SCHEDULER","Job %d %s -> CANCELLED (requested by %s)",id,from,user);
         snprintf(event,sizeof(event),"[Event] Job %d %s -> CANCELLED (requested by %s).\n",id,from,user);
         push_event(owner,event);
+        checkpoint_store_free(id); // a requeued job can still hold bytes from a migrate or preempt
         dependency_on_job_failed_or_cancelled(id); // jobs waiting on it get cancelled too,needs both locks let go first
         resp.ok=1;
         snprintf(resp.message,sizeof(resp.message),"Job %d cancelled",id);
@@ -261,12 +266,56 @@ void handle_cancel_cron(int fd,void *payload,uint32_t len){
     send_packet(fd,MSG_CRON_CANCEL_RESP,&resp,sizeof(resp));
 }
 
-// migrate <id>: stub until phase 2,always says no
+// migrate <id>: stops a running job on its worker so it goes back to QUEUED and resumes from its checkpoint elsewhere
 void handle_migrate(int fd,void *payload,uint32_t len){
-    (void)payload;
-    (void)len;
-    struct migrate_resp_payload resp={0}; // worker_id,ckpt_num and the rest of message stay 0
-    resp.ok=0;
-    snprintf(resp.message,sizeof(resp.message),"not implemented");
+    struct migrate_resp_payload resp={0}; // worker_id,ckpt_num and the rest of message stay 0 unless set
+    if(payload==NULL || len<sizeof(struct migrate_req_payload)){
+        snprintf(resp.message,sizeof(resp.message),"Invalid migrate request payload.");
+        send_packet(fd,MSG_MIGRATE_RESP,&resp,sizeof(resp));
+        return;
+    }
+    int id=((struct migrate_req_payload *)payload)->job_id;
+    char user[32];
+    find_username(fd,user);
+
+    // same order as handle_cancel,no pass can be halfway through starting this job
+    pthread_mutex_lock(&pass_lock);
+    pthread_mutex_lock(&job_table_lock);
+    job_t *job=NULL;
+    if(id >= 1 && (unsigned int)id <= job_count) job=job_table[id-1];
+
+    const char *why=NULL; // %d gets the id below
+    if(job==NULL) why="Job %d does not exist.";
+    else if(job->state!=JOB_RUNNING) why="Job %d is not RUNNING (cannot migrate).";
+    else if(job->migrate_requested!=0) why="Job %d is already being migrated.";
+    else if(job->cancel_requested!=0) why="Job %d is being cancelled.";
+    if(why!=NULL){
+        pthread_mutex_unlock(&job_table_lock);
+        pthread_mutex_unlock(&pass_lock);
+        snprintf(resp.message,sizeof(resp.message),why,id);
+        send_packet(fd,MSG_MIGRATE_RESP,&resp,sizeof(resp));
+        return;
+    }
+
+    // the worker stops it,MSG_JOB_COMPLETE with was_migrated puts it back in the queue,skipping this worker once
+    job->migrate_requested=1;
+    job->migrated_from=job->assigned_worker_id;
+    int worker_id=job->assigned_worker_id;
+    pthread_mutex_unlock(&job_table_lock);
+
+    struct migrate_req_payload stop={0};
+    stop.job_id=id;
+    int sent=worker_send(worker_id,MSG_MIGRATE,&stop,sizeof(stop)); // -1 if the worker is gone,its rescue requeues the job anyway
+    pthread_mutex_unlock(&pass_lock); // kept till after the send,like handle_cancel
+
+    int num,age;
+    uint32_t size;
+    checkpoint_store_meta(id,&num,&size,&age); // 0 if the job hasn't checkpointed yet
+    if(sent<0) log_line("SCHEDULER","Job %d migration requested by %s,worker %d unreachable",id,user,worker_id);
+    else log_line("SCHEDULER","Job %d migration requested by %s (from Worker %d)",id,user,worker_id);
+
+    resp.ok=1;
+    resp.worker_id=worker_id;
+    resp.ckpt_num=num;
     send_packet(fd,MSG_MIGRATE_RESP,&resp,sizeof(resp));
 }

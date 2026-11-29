@@ -12,6 +12,7 @@
 #include "client_ops.h"
 
 volatile int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it, -1 after ctrl+c
+volatile int migrate_job; // job id of the latest migrate request, same idea as logs_job
 
 // prints one packet the way the spec shows it, login acks print nothing
 static void show_packet(struct msg_header *hdr, void *payload) {
@@ -41,6 +42,7 @@ static void show_packet(struct msg_header *hdr, void *payload) {
         struct cron_cancel_resp_payload *p=payload;
         printf("[Client] %.*s\n", (int)sizeof(p->message), p->message); // "Cron 1 cancelled" or why it wasn't
     }
+    else if (hdr->type==MSG_MIGRATE_RESP && hdr->payload_len>=sizeof(struct migrate_resp_payload)) print_migrate_reply(payload, migrate_job);
     else if (hdr->type==MSG_NODES_RESP || hdr->type==MSG_EVENT_PUSH) {
         if (payload) { // the scheduler's text already ends with a newline, add one only if it forgot
             char *text=payload;

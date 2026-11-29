@@ -252,6 +252,7 @@ void dependency_on_job_failed_or_cancelled(unsigned int job_id){
                 continue;
             }
             child->state=JOB_CANCELLED;
+            checkpoint_store_free(c); // store lock is innermost,fine under job_table_lock
             snprintf(child->fail_reason,sizeof(child->fail_reason),"Dependency Job %u failed",parent);
             snprintf(text,sizeof(text),"[Event] Job %u CANCELLED (dependency Job %u failed).\n",c,parent);
             add_event(&ev,c,parent,child->owner,text);

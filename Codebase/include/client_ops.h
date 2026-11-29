@@ -5,6 +5,7 @@
 int validate_username(const char *username);
 
 extern volatile int logs_job; // job id of the latest logs request, set in commands.c and used for the footer, ctrl+c sets it to -1
+extern volatile int migrate_job; // job id of the latest migrate request, the reply doesn't carry it
 
 // prints msg on stderr and exits
 void die(char *msg);

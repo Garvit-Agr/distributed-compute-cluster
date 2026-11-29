@@ -138,7 +138,18 @@ void handle_user_command(const char *cmd_line, int server_fd) {
             r=send_packet(server_fd, MSG_CRON_CANCEL, &p, sizeof(p));
         }
     }
-    else printf("unknown command, try nodes, submit, status, logs, cancel, crons or cancel-cron\n");
+    else if (!strcmp(word, "migrate")) {
+        char *end;
+        long id=strtol(cmd_line+7, &end, 10); // same checks as cancel, 7 skips "migrate"
+        while (*end==' ' || *end=='\t') end++;
+        if (end==cmd_line+7 || *end || id<=0 || id>INT32_MAX) printf("usage: migrate <job_id>\n");
+        else {
+            struct migrate_req_payload p={.job_id=(int32_t)id};
+            migrate_job=(int)id; // set before sending, the listener prints the reply with it
+            r=send_packet(server_fd, MSG_MIGRATE, &p, sizeof(p));
+        }
+    }
+    else printf("unknown command, try nodes, submit, status, logs, cancel, migrate, crons or cancel-cron\n");
 
     if (r<0) printf("[Client] could not reach the scheduler\n");
 }
@@ -166,6 +177,7 @@ void print_status_reply(const struct status_resp_payload *r) {
         if (r->state==JOB_COMPLETED || r->state==JOB_FAILED) printf("  - Exit Code: %d\n", r->exit_code);
     }
     if (r->fail_reason[0]) printf("  - Reason: %.*s\n", (int)sizeof(r->fail_reason), r->fail_reason); // %.*s stops at the array end even without a 0
+    if (r->ckpt_num>0) printf("  - Checkpoint: #%d (%u bytes, %ds ago)\n", r->ckpt_num, r->ckpt_size, r->ckpt_age_sec); // left out if it never checkpointed
 
     // a queued, waiting or lost job isn't on any worker right now, even if an old attempt was
     int on_worker=r->state!=JOB_QUEUED && r->state!=JOB_WAITING && r->state!=JOB_LOST && r->assigned_worker_id>0;
@@ -189,4 +201,11 @@ void print_cron_table(const struct cron_list_resp_payload *r) {
         printf("%-4d | %-8s | %-5d | %-12.*s | %.*s\n", e->cron_id, every, e->run_count,
                (int)sizeof(e->owner), e->owner, (int)sizeof(e->command), e->command);
     }
+}
+
+// prints the migrate reply, job_id comes from the request since the reply doesn't carry it
+void print_migrate_reply(const struct migrate_resp_payload *r, int job_id) {
+    if (!r->ok) printf("[Client] Error: %.*s\n", (int)sizeof(r->message), r->message); // "Job 4 is not RUNNING (cannot migrate)." etc
+    else if (r->ckpt_num>0) printf("[Client] Migrating Job %d off Worker %d. It will resume from checkpoint #%d.\n", job_id, r->worker_id, r->ckpt_num);
+    else printf("[Client] Migrating Job %d off Worker %d (no checkpoint yet).\n", job_id, r->worker_id);
 }
