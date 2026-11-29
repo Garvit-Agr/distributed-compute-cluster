@@ -528,7 +528,9 @@ int main(int argc, char *argv[])
         // drain while not connected: no jobs are running, just leave
         if(drain_requested){
             log_line("WORKER","Drain complete (0 active jobs). Exiting gracefully.");
-            return 0;
+            // _exit, not return: exit() would wait on stdin held by the worker> thread
+            fflush(stdout);
+            _exit(0);
         }
 
         // try UDP discovery first, the command line address is only a fallback
@@ -608,7 +610,9 @@ int main(int argc, char *argv[])
         // drain finished: every job already reported, so just close and exit
         if(drain_done){
             close(sched_fd);
-            return 0;
+            // same as above, the worker> thread may still be blocked reading stdin
+            fflush(stdout);
+            _exit(0);
         }
 
         // purge: kill every running job before reconnecting
