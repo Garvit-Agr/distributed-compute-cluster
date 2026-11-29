@@ -1,7 +1,6 @@
 #include<unistd.h>
 #include<fcntl.h>
 #include<signal.h>
-#include<dirent.h>
 #include<sys/types.h>
 #include<sys/wait.h>
 #include<pthread.h>
@@ -30,6 +29,8 @@ struct active_job{
     pid_t pid;
     uint64_t cur_ram_mb,peak_ram_mb,page_faults,cpu_time_ms;
     int kill_reason;
+    struct timespec migrate_start; // when SIGTERM went out for MSG_MIGRATE
+    int migrate_killed; // 1 once the grace ran out and SIGKILL was sent
 };
 
 // jobs running right now, shared by job threads, heartbeats and cancel
@@ -118,24 +119,9 @@ pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_p
     return pid;
 }
 
-// deletes every file in the job folder, then the folder itself
-static void remove_job_dir(int job_id)
-{
-    char dir_path[256], file_path[512];
-    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
-
-    DIR *d = opendir(dir_path);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-                continue;
-            snprintf(file_path, sizeof(file_path), "%s/%s", dir_path, e->d_name);
-            unlink(file_path);
-        }
-        closedir(d);
-    }
-    rmdir(dir_path);
+// deletes the whole job folder, checkpoint/ included (recursive delete lives in checkpoint.c)
+static void remove_job_dir(int job_id){
+    checkpoint_discard_staged(job_id);
 }
 
 // seconds since start on a clock that never jumps
@@ -157,6 +143,24 @@ static void set_kill_reason(int job_id,int reason){
         }
     }
     pthread_mutex_unlock(&active_jobs_lock);
+}
+
+// 1 the first time a migrating job is past its MIGRATE_GRACE_SEC, so the caller sends SIGKILL once
+static int migrate_grace_over(int job_id){
+    int over=0;
+    pthread_mutex_lock(&active_jobs_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(active_jobs[i].active==1 && active_jobs[i].job_id==job_id){
+            if(active_jobs[i].kill_reason==KILL_MIGRATED && !active_jobs[i].migrate_killed &&
+               seconds_since(&active_jobs[i].migrate_start)>=(double)MIGRATE_GRACE_SEC){
+                active_jobs[i].migrate_killed=1;
+                over=1;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&active_jobs_lock);
+    return over;
 }
 
 // latest numbers for this job, peak only ever goes up
@@ -202,6 +206,11 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     // let Member C's streamer start reading output.log
     start_log_streamer(job->job_id,scheduler_fd,log_path);
 
+    // watch the job's checkpoint/state every 500 ms
+    char ckpt_dir[64];
+    snprintf(ckpt_dir,sizeof(ckpt_dir),"/tmp/osn_job_%d/checkpoint",job->job_id);
+    start_checkpoint_poller(job->job_id,scheduler_fd,ckpt_dir);
+
     // poll with WNOHANG so we can sample telemetry and enforce limits while it runs
     int status=0;
     while(1){
@@ -221,6 +230,13 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
         int have_telemetry=get_process_telemetry(pid,&rss,&faults,&cpu_ms)==0;
         if(have_telemetry){
             save_telemetry(job->job_id,rss,faults,cpu_ms);
+        }
+
+        // migrating and SIGTERM was ignored for 2 s: SIGKILL the whole group, the next waitpid reaps it
+        if(migrate_grace_over(job->job_id)){
+            if(kill(-pid,SIGKILL)<0){
+                kill(pid,SIGKILL);
+            }
         }
 
         // over the wall-clock limit or the ram limit: mark why, kill, reap now
@@ -264,6 +280,7 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     done.timed_out=final.kill_reason==KILL_TIMEOUT || done.term_signal==SIGXCPU;
     done.was_cancelled=final.kill_reason==KILL_CANCELLED;
     done.was_preempted=final.kill_reason==KILL_PREEMPTED;
+    done.was_migrated=final.kill_reason==KILL_MIGRATED;
     done.peak_ram_mb=final.peak_ram_mb;
     done.page_faults=final.page_faults;
     done.cpu_time_ms=final.cpu_time_ms;
@@ -272,18 +289,22 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     if(done.was_preempted){
         // not a failure, the scheduler puts it back in the queue
         log_line(worker_tag,"Job %d PREEMPTED (killed to make room for a priority 1 job).",job->job_id);
+    }else if(done.was_migrated){
+        // not a failure either, it resumes from its checkpoint on another worker
+        log_line(worker_tag,"Job %d STOPPED for live migration.",job->job_id);
     }else if(done.reason[0]!='\0'){
         log_line("ERROR","Job %d Failed. Diagnosis: %s",job->job_id,done.reason);
     }else{
         log_line(worker_tag,"Job %d COMPLETED (exit code 0).",job->job_id);
     }
 
-    // last output out, then tell the scheduler
+    // last output and last checkpoint out first, so the scheduler has them before the result
     stop_and_flush_log_streamer(job->job_id,scheduler_fd,log_path);
-    send_packet(scheduler_fd,MSG_JOB_COMPLETE,&done,sizeof(done));
+    stop_and_flush_checkpoint_poller(job->job_id,scheduler_fd,ckpt_dir);
 
-    // clean up the sandbox folder
+    // clean up before reporting: a migrated job may be restarted on this same worker right after
     remove_job_dir(job->job_id);
+    send_packet(scheduler_fd,MSG_JOB_COMPLETE,&done,sizeof(done));
     return 0;
 }
 
@@ -348,8 +369,28 @@ int preempt_running_job(int job_id){
     return -1;
 }
 
-// stub: MSG_MIGRATE soft stop comes in phase 2, -1 means not running here
+// MSG_MIGRATE: SIGTERM so the job can save a last checkpoint, SIGKILL comes MIGRATE_GRACE_SEC later
+// -1 if it isn't running here or is already being killed for another reason
 int migrate_running_job(int job_id){
-    (void)job_id;
+    pthread_mutex_lock(&active_jobs_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(active_jobs[i].active==1 && active_jobs[i].job_id==job_id){
+            // never overwrite timeout, cancel, memory or preempt
+            if(active_jobs[i].kill_reason!=KILL_NONE){
+                pthread_mutex_unlock(&active_jobs_lock);
+                return -1;
+            }
+            active_jobs[i].kill_reason=KILL_MIGRATED;
+            clock_gettime(CLOCK_MONOTONIC,&active_jobs[i].migrate_start);
+            pid_t target_pid=active_jobs[i].pid;
+            // whole group, so anything the job forked gets it too
+            if(kill(-target_pid,SIGTERM)<0){
+                kill(target_pid,SIGTERM);
+            }
+            pthread_mutex_unlock(&active_jobs_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&active_jobs_lock);
     return -1;
 }
