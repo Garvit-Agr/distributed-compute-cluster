@@ -106,8 +106,11 @@ void handle_user_command(const char *cmd_line, int server_fd) {
         if (sscanf(cmd_line, "logs %d", &p.job_id)!=1 || p.job_id<=0) printf("usage: logs <job_id> [-f]\n");
         else {
             p.follow=strstr(cmd_line, "-f")!=NULL; // -f anywhere on the line means follow
+            if (logs_job==-1) pending_clear(&logs_pending); // after ctrl+c the stopped follow may never send its eof
             logs_job=p.job_id;
+            pending_push(&logs_pending, p.job_id); // before sending, the reply can beat us otherwise
             r=send_packet(server_fd, MSG_LOGS_REQ, &p, sizeof(p));
+            if (r<0) pending_undo(&logs_pending);
         }
     }
     else if (!strcmp(word, "submit")) {
@@ -145,8 +148,9 @@ void handle_user_command(const char *cmd_line, int server_fd) {
         if (end==cmd_line+7 || *end || id<=0 || id>INT32_MAX) printf("usage: migrate <job_id>\n");
         else {
             struct migrate_req_payload p={.job_id=(int32_t)id};
-            migrate_job=(int)id; // set before sending, the listener prints the reply with it
+            pending_push(&migrate_pending, (int)id); // before sending, the listener prints the reply with it
             r=send_packet(server_fd, MSG_MIGRATE, &p, sizeof(p));
+            if (r<0) pending_undo(&migrate_pending);
         }
     }
     else printf("unknown command, try nodes, submit, status, logs, cancel, migrate, crons or cancel-cron\n");

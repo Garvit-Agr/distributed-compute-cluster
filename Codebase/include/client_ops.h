@@ -4,8 +4,19 @@
 // 1 if it's 1 to 31 chars of letters, digits, _ - or . else 0
 int validate_username(const char *username);
 
-extern volatile int logs_job; // job id of the latest logs request, set in commands.c and used for the footer, ctrl+c sets it to -1
-extern volatile int migrate_job; // job id of the latest migrate request, the reply doesn't carry it
+extern volatile int logs_job; // job id of the latest logs request, ctrl+c sets it to -1 so the listener drops the rest of the stream
+
+// logs and migrate replies don't carry the job id, but they come back in the order we sent the requests
+// so commands.c pushes the id before sending and the listener pops the oldest one when the reply comes
+struct pending_ids {
+    int ids[32];
+    int head, count;
+};
+extern struct pending_ids logs_pending, migrate_pending;
+void pending_push(struct pending_ids *q, int id);
+int pending_pop(struct pending_ids *q); // oldest id, 0 if nothing is pending
+void pending_undo(struct pending_ids *q); // drops the newest one, for a request that never got sent
+void pending_clear(struct pending_ids *q);
 
 // prints msg on stderr and exits
 void die(char *msg);

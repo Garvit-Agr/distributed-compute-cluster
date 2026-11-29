@@ -11,8 +11,42 @@
 #include "job.h"
 #include "client_ops.h"
 
-volatile int logs_job; // job id of the latest logs request, the reply does not carry it but the footer needs it, -1 after ctrl+c
-volatile int migrate_job; // job id of the latest migrate request, same idea as logs_job
+volatile int logs_job; // job id of the latest logs request, -1 after ctrl+c
+struct pending_ids logs_pending, migrate_pending;
+static pthread_mutex_t pending_lock=PTHREAD_MUTEX_INITIALIZER; // main pushes, the listener pops
+
+// if 32 are already waiting the oldest gets overwritten, that many unanswered requests never happens
+void pending_push(struct pending_ids *q, int id) {
+    pthread_mutex_lock(&pending_lock);
+    q->ids[(q->head+q->count)%32]=id;
+    if (q->count<32) q->count++;
+    else q->head=(q->head+1)%32;
+    pthread_mutex_unlock(&pending_lock);
+}
+
+int pending_pop(struct pending_ids *q) {
+    int id=0;
+    pthread_mutex_lock(&pending_lock);
+    if (q->count>0) {
+        id=q->ids[q->head];
+        q->head=(q->head+1)%32;
+        q->count--;
+    }
+    pthread_mutex_unlock(&pending_lock);
+    return id;
+}
+
+void pending_undo(struct pending_ids *q) {
+    pthread_mutex_lock(&pending_lock);
+    if (q->count>0) q->count--;
+    pthread_mutex_unlock(&pending_lock);
+}
+
+void pending_clear(struct pending_ids *q) {
+    pthread_mutex_lock(&pending_lock);
+    q->head=q->count=0;
+    pthread_mutex_unlock(&pending_lock);
+}
 
 // prints one packet the way the spec shows it, login acks print nothing
 static void show_packet(struct msg_header *hdr, void *payload) {
@@ -42,7 +76,7 @@ static void show_packet(struct msg_header *hdr, void *payload) {
         struct cron_cancel_resp_payload *p=payload;
         printf("[Client] %.*s\n", (int)sizeof(p->message), p->message); // "Cron 1 cancelled" or why it wasn't
     }
-    else if (hdr->type==MSG_MIGRATE_RESP && hdr->payload_len>=sizeof(struct migrate_resp_payload)) print_migrate_reply(payload, migrate_job);
+    else if (hdr->type==MSG_MIGRATE_RESP && hdr->payload_len>=sizeof(struct migrate_resp_payload)) print_migrate_reply(payload, pending_pop(&migrate_pending)); // every migrate gets exactly one reply
     else if (hdr->type==MSG_NODES_RESP || hdr->type==MSG_EVENT_PUSH) {
         if (payload) { // the scheduler's text already ends with a newline, add one only if it forgot
             char *text=payload;
@@ -54,7 +88,7 @@ static void show_packet(struct msg_header *hdr, void *payload) {
         struct logs_resp_payload *p=payload;
         int n=hdr->payload_len-sizeof(*p); // the raw log bytes come right after the struct
         if (n>0) printf("%.*s", n, (char *)payload+sizeof(*p)); // %.*s takes the length first, then the bytes
-        if (p->is_eof) printf("-- Job %d finished --\n", logs_job);
+        if (p->is_eof) printf("-- Job %d finished --\n", pending_pop(&logs_pending)); // only the eof ends a request, chunks before it don't pop
     }
 }
 
@@ -69,6 +103,8 @@ struct listener_ctx {
 static void reconnect_to_scheduler(struct listener_ctx *ctx) {
     printf("\r\033[K[Client] Scheduler disconnected. Attempting to reconnect...\n");
     close(*ctx->fd_ptr); // the old socket is dead, give the fd back
+    pending_clear(&logs_pending); // replies to the old connection's requests are never coming
+    pending_clear(&migrate_pending);
 
     while (1) {
         char ip[INET_ADDRSTRLEN];
