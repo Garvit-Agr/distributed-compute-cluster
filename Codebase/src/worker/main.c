@@ -217,6 +217,11 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
     a->sched_fd=sched_fd;
     a->pinned=0;
 
+    // fresh start: wipe a leftover folder from a crashed run with the same id
+    if(!checkpoint_has_staged(a->job.job_id)){
+        checkpoint_discard_staged(a->job.job_id);
+    }
+
     if(a->job.is_path_cmd){
         // bare command like ls, execvp finds it in PATH, never cached
         snprintf(a->bin_path,sizeof(a->bin_path),"%s",a->job.binary_name);
@@ -255,6 +260,12 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
             }
             log_line(worker_tag,"Job %d: running %s from cache (sha %.8s...).",a->job.job_id,name,a->job.sha256_hex);
         }else{
+            // an empty file would run through /bin/sh and exit 0
+            if(a->job.binary_size==0){
+                report_assign_failure(sched_fd,a->job.job_id,"binary is empty (0 bytes)");
+                free(a);
+                return;
+            }
             // binary bytes follow the struct, write them with 0755
             if(len-sizeof(a->job)<a->job.binary_size){
                 report_assign_failure(sched_fd,a->job.job_id,"binary arrived incomplete");
@@ -306,6 +317,8 @@ static void handle_job_assign(int sched_fd,const char *payload,uint32_t len){
         free(a);
         return;
     }
+    // the staged checkpoint is now in use
+    checkpoint_clear_staged_flag(a->job.job_id);
     pthread_detach(tid);
 }
 

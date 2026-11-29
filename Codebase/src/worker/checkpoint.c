@@ -48,6 +48,55 @@ static void rm_rf(const char *path){
     rmdir(path);
 }
 
+// job ids with a restored checkpoint waiting for their MSG_JOB_ASSIGN
+static int staged_ids[MAX_JOBS_PER_HEARTBEAT];
+static int staged_used[MAX_JOBS_PER_HEARTBEAT];
+static pthread_mutex_t staged_lock=PTHREAD_MUTEX_INITIALIZER;
+
+static void checkpoint_mark_staged(int job_id){
+    pthread_mutex_lock(&staged_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(staged_used[i] && staged_ids[i]==job_id){
+            pthread_mutex_unlock(&staged_lock);
+            return;
+        }
+    }
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(!staged_used[i]){
+            staged_used[i]=1;
+            staged_ids[i]=job_id;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&staged_lock);
+}
+
+// 1 if a checkpoint was staged for this job and not used yet
+int checkpoint_has_staged(int job_id){
+    int found=0;
+    pthread_mutex_lock(&staged_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(staged_used[i] && staged_ids[i]==job_id){
+            found=1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&staged_lock);
+    return found;
+}
+
+// job started or was dropped, its staged mark is used up
+void checkpoint_clear_staged_flag(int job_id){
+    pthread_mutex_lock(&staged_lock);
+    for(int i=0;i<MAX_JOBS_PER_HEARTBEAT;i++){
+        if(staged_used[i] && staged_ids[i]==job_id){
+            staged_used[i]=0;
+            staged_ids[i]=0;
+        }
+    }
+    pthread_mutex_unlock(&staged_lock);
+}
+
 // writes a restored checkpoint as the job's state file before it starts, 0 ok, -1 error
 int checkpoint_stage_for_job(int job_id,const void *data,uint32_t len){
     // bad input never creates folders
@@ -105,11 +154,13 @@ int checkpoint_stage_for_job(int job_id,const void *data,uint32_t len){
         unlink(tmp_path);
         return -1;
     }
+    checkpoint_mark_staged(job_id);
     return 0;
 }
 
 // job never started: delete its folder and anything staged in it
 void checkpoint_discard_staged(int job_id){
+    checkpoint_clear_staged_flag(job_id);
     char job_dir[64];
     snprintf(job_dir,sizeof(job_dir),"/tmp/osn_job_%d",job_id);
     rm_rf(job_dir);

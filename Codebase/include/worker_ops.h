@@ -48,6 +48,8 @@ int migrate_running_job(int job_id);
 // checkpoint.c: restored checkpoint and the 500 ms state file poller
 int checkpoint_stage_for_job(int job_id,const void *data,uint32_t len); // writes /tmp/osn_job_<id>/checkpoint/state, 0 ok
 void checkpoint_discard_staged(int job_id); // job never started: delete the staged folder
+int checkpoint_has_staged(int job_id); // 1 if a restored checkpoint waits for this job
+void checkpoint_clear_staged_flag(int job_id); // job started, the staged mark is used up
 int start_checkpoint_poller(int job_id,int sched_fd,const char *ckpt_dir);
 void stop_and_flush_checkpoint_poller(int job_id,int sched_fd,const char *ckpt_dir); // final check and send before MSG_JOB_COMPLETE
 

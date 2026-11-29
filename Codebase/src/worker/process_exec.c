@@ -5,6 +5,9 @@
 #include<sys/wait.h>
 #include<pthread.h>
 #include<errno.h>
+#ifdef __linux__
+#include<sys/prctl.h>
+#endif
 #include"common.h"
 #include"protocol.h"
 #include"worker_ops.h"
@@ -72,6 +75,7 @@ static void active_job_remove(int job_id,struct active_job *out){
 pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_path){
     // read lock: forks run together, but never while a binary is open for writing
     pthread_rwlock_rdlock(&spawn_lock);
+    pid_t worker_pid=getpid(); // the child checks this to know if the worker already died
     pid_t pid=fork();
     if(pid!=0){
         pthread_rwlock_unlock(&spawn_lock);
@@ -94,6 +98,16 @@ pid_t spawn_sandboxed_job(const struct job_assign_payload *job,const char *bin_p
         if(apply_sandbox(job->job_id,job->ram_mb,job->time_sec)<0){
             _exit(1);
         }
+
+#ifdef __linux__
+        // die with the worker, set after setuid since changing user clears it
+        prctl(PR_SET_PDEATHSIG,SIGKILL);
+        if(getppid()!=worker_pid){
+            _exit(1);
+        }
+#else
+        (void)worker_pid;
+#endif
 
         // send everything the job prints into output.log instead of the worker terminal
         char log_path[256];
@@ -275,6 +289,8 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     if(WIFEXITED(status)){
         done.exit_code=WEXITSTATUS(status);
     }else if(WIFSIGNALED(status)){
+        // killed by a signal, there is no exit code
+        done.exit_code=-1;
         done.term_signal=WTERMSIG(status);
     }
     done.timed_out=final.kill_reason==KILL_TIMEOUT || done.term_signal==SIGXCPU;
@@ -292,6 +308,9 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     }else if(done.was_migrated){
         // not a failure either, it resumes from its checkpoint on another worker
         log_line(worker_tag,"Job %d STOPPED for live migration.",job->job_id);
+    }else if(done.was_cancelled){
+        // the user asked for it, not a failure
+        log_line(worker_tag,"Job %d CANCELLED.",job->job_id);
     }else if(done.reason[0]!='\0'){
         log_line("ERROR","Job %d Failed. Diagnosis: %s",job->job_id,done.reason);
     }else{
