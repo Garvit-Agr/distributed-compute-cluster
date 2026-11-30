@@ -2,6 +2,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
@@ -12,9 +13,6 @@
 int tcp_port=0;
 int discovery_port=DEFAULT_DISCOVERY_PORT;
 sched_algo_t scheduler_algo=ALGO_FIFO;
-
-// from scheduler_pass.c
-void send_job_assign(job_t *job,int worker_id);
 
 // from client_requests.c
 extern pthread_mutex_t clients_lock;
@@ -110,11 +108,25 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
 
     // fill a new job from the request
     job_t job={0};
+    struct submit_ack_payload ack={0};
     find_username(fd,job.owner);
-    strncpy(job.binary_path,req->binary_path,255);
-    // hash the program by its bytes,PATH commands like ls are never hashed
-    if(is_path_command(job.binary_path)==0){
-        compute_file_sha256(job.binary_path,job.sha256_hex);
+    if(req->binary_path[0]=='\0' || memchr(req->binary_path,'\0',sizeof(req->binary_path))==NULL){
+        ack.status=BINARY_UNREADABLE;
+        send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
+        return;
+    }
+    strcpy(job.binary_path,req->binary_path);
+    job.is_path_cmd=is_path_command(job.binary_path);
+    // reject bad files before creating either a job or a cron template
+    if(job.is_path_cmd==0){
+        struct stat file;
+        if(access(job.binary_path,R_OK)!=0 || stat(job.binary_path,&file)!=0 ||
+           !S_ISREG(file.st_mode) || file.st_size<=0 ||
+           compute_file_sha256(job.binary_path,job.sha256_hex)!=0){
+            ack.status=BINARY_UNREADABLE;
+            send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
+            return;
+        }
     }
     job.req_cores=req->cores;
     job.req_ram_mb=req->ram_mb;
@@ -125,7 +137,6 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     job.group_id=req->group_id;
     job.state=JOB_QUEUED;
     job.queue_enter_time=time(NULL);
-    struct submit_ack_payload ack={0};
 
     // -every makes a cron template,not a job
     if(req->every_sec>0){
@@ -220,7 +231,7 @@ void handle_cache_missing(int worker_id,void *payload,uint32_t len){
     job_t *job=job_table_lookup(miss->job_id);
     if(job!=NULL && job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id){
         log_line("SCHEDULER","Job %u: Worker %d lost its cached copy, sending the full file",job->job_id,worker_id);
-        send_job_assign(job,worker_id);
+        send_job_assign(job,worker_id,0);
     }
 }
 

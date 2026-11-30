@@ -50,6 +50,7 @@
 
 // submit ack status when a dependency job or group doesn't exist
 #define DEP_NOT_FOUND -3
+#define BINARY_UNREADABLE -4 // submit path is missing, unreadable, or not a nonempty file
 
 // checkpoints and migration
 #define CHECKPOINT_POLL_MS 500 // worker checks the state file this often

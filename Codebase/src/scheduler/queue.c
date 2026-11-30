@@ -23,13 +23,6 @@ void queue_insert(unsigned int job_id){
     queue[i]=job_id;
 }
 
-// empties the queue
-void queue_init(){
-    pthread_mutex_lock(&queue_lock);
-    queue_len=0;
-    pthread_mutex_unlock(&queue_lock);
-}
-
 // never blocks,0 if added or QUEUE_FULL
 int queue_push(unsigned int job_id){
     int result=QUEUE_FULL;

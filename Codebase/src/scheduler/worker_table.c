@@ -101,28 +101,6 @@ int worker_mark_disconnected(int worker_id){
     return rescue;
 }
 
-int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out)
-{
-    int found = -1;
-
-    pthread_mutex_lock(&table_lock);
-
-    // first ALIVE worker with enough free cores, ram and gpus
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        struct worker_node *w = &cluster[i];
-        if (w->worker_id == 0 || w->state != WORKER_ALIVE)
-            continue;
-        if (w->free_cores >= cores && w->free_ram_mb >= ram_mb && w->free_gpus >= gpus) {
-            *out = *w;
-            found = 0;
-            break;
-        }
-    }
-
-    pthread_mutex_unlock(&table_lock);
-    return found;
-}
-
 int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus)
 {
     int ret = -1;
@@ -413,14 +391,4 @@ int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha,int excl
         return worker_choose_best_ex(cores,ram_mb,gpus,sha,0,best,runner_up);
     }
     return count;
-}
-
-// same without skipping any worker
-int worker_choose_best_sha(int cores,int ram_mb,int gpus,const char *sha,struct worker_node *best,struct worker_node *runner_up){
-    return worker_choose_best_ex(cores,ram_mb,gpus,sha,0,best,runner_up);
-}
-
-// same without a binary,used when no hash is known
-int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up){
-    return worker_choose_best_sha(cores,ram_mb,gpus,"",best,runner_up);
 }

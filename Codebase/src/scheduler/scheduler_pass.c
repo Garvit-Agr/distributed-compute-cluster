@@ -7,6 +7,9 @@
 // only one pass runs at a time,so a job never gets two workers
 pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
 
+// status reads job fields under this same lock
+extern pthread_mutex_t job_table_lock;
+
 // from worker_table.c
 int worker_total_cores(void);
 int worker_get_alive(int worker_id,struct worker_node *out);
@@ -41,14 +44,24 @@ unsigned int other_user_job(unsigned int *ids,int count,const char *owner,int to
     return 0;
 }
 
+static void send_checkpoint(job_t *job,int worker_id);
+
+// finish a failed dispatch through the same path as a worker's failed job
+static int fail_assignment(job_t *job,int worker_id,const char *reason){
+    struct job_complete_payload done={.job_id=job->job_id,.exit_code=-1};
+    snprintf(done.reason,sizeof(done.reason),"%s",reason);
+    handle_job_complete(worker_id,&done,sizeof(done));
+    return -1;
+}
+
 // sends the job to its worker,the binary bytes go right after it
-void send_job_assign(job_t *job,int worker_id){
+int send_job_assign(job_t *job,int worker_id,int restore_checkpoint){
     struct job_assign_payload head={0};
     char *bin=NULL;
     uint32_t size=0;
 
     // PATH commands like ls send no bytes
-    head.is_path_cmd=is_path_command(job->binary_path);
+    head.is_path_cmd=job->is_path_cmd;
     strcpy(head.sha256_hex,job->sha256_hex);
     if(head.is_path_cmd==0 && job->sha256_hex[0]!='\0' && cache_tracker_has_sha(worker_id,job->sha256_hex)==1){
         // the worker has it already: send only the hash
@@ -56,10 +69,10 @@ void send_job_assign(job_t *job,int worker_id){
         log_line("SCHEDULER","Job %u: %s already cached (sha %.8s...) on Worker %d, not sending",job->job_id,job->binary_path,job->sha256_hex,worker_id);
     }
     else if(head.is_path_cmd==0){
-        read_binary_file(job->binary_path,&bin,&size);
-        log_line("SCHEDULER","Job %u: sent %s (%u bytes, sha %.8s...) -> Worker %d",job->job_id,job->binary_path,size,job->sha256_hex,worker_id);
-        if(size>0 && job->sha256_hex[0]!='\0'){
-            cache_tracker_add_sha(worker_id,job->sha256_hex);
+        if(read_binary_file(job->binary_path,&bin,&size)<0 || size==0 ||
+           size>UINT32_MAX-sizeof(head)){
+            free(bin);
+            return fail_assignment(job,worker_id,"Executable is unreadable, empty, or too large");
         }
     }
     head.job_id=job->job_id;
@@ -70,17 +83,34 @@ void send_job_assign(job_t *job,int worker_id){
     head.binary_size=size;
 
     char *packet=malloc(sizeof(head)+size);
+    if(packet==NULL){
+        free(bin);
+        return fail_assignment(job,worker_id,"Could not allocate the job assignment");
+    }
     memcpy(packet,&head,sizeof(head));
     if(size>0){
         memcpy(packet+sizeof(head),bin,size);
     }
-    worker_send(worker_id,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
+    if(restore_checkpoint){
+        send_checkpoint(job,worker_id);
+    }
+    int sent=worker_send(worker_id,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
     free(packet);
     free(bin);
+    if(sent<0){
+        return -1; // a disconnected worker's jobs are requeued by worker rescue
+    }
+    if(size>0){
+        log_line("SCHEDULER","Job %u: sent %s (%u bytes, sha %.8s...) -> Worker %d",job->job_id,job->binary_path,size,job->sha256_hex,worker_id);
+        if(job->sha256_hex[0]!='\0'){
+            cache_tracker_add_sha(worker_id,job->sha256_hex);
+        }
+    }
+    return 0;
 }
 
 // sends the job's latest checkpoint to its new worker,nothing if it has none
-void send_checkpoint(job_t *job,int worker_id){
+static void send_checkpoint(job_t *job,int worker_id){
     void *data=NULL;
     uint32_t len=0;
     int num=0;
@@ -206,7 +236,9 @@ void try_preempt(job_t *p1){
                 for(int i=0;i<n;i++){
                     struct cancel_payload kill={0};
                     kill.job_id=victims[i]->job_id;
+                    pthread_mutex_lock(&job_table_lock);
                     victims[i]->held_for=p1->job_id;
+                    pthread_mutex_unlock(&job_table_lock);
                     worker_send(worker_id,MSG_PREEMPT_KILL,&kill,sizeof(kill));
                     log_line("SCHEDULER","Job %u preempted for Job %u (kill sent to Worker %d)",victims[i]->job_id,p1->job_id,worker_id);
                 }
@@ -236,7 +268,9 @@ void run_scheduling_pass(sched_algo_t algo){
             if(p1!=NULL && p1->state==JOB_QUEUED){
                 continue;
             }
+            pthread_mutex_lock(&job_table_lock);
             job->held_for=0;
+            pthread_mutex_unlock(&job_table_lock);
         }
 
         // fair share: a user holding more than half the cores waits while another user is waiting
@@ -263,10 +297,13 @@ void run_scheduling_pass(sched_algo_t algo){
         if(found==0){
             // choose: the job leaves the queue and runs on this worker
             queue_remove(job->job_id);
+            pthread_mutex_lock(&job_table_lock);
             job->assigned_worker_id=worker.worker_id;
-            job_table_update_state(job->job_id,JOB_RUNNING);
+            job->state=JOB_RUNNING;
+            job->exit_code=-1;
             job->migrated_from=0; // it has a new worker,nothing to skip next time
             job->migrate_requested=0;
+            pthread_mutex_unlock(&job_table_lock);
             // log why this worker,before sending (sending marks the binary as cached)
             unsigned int id=job->job_id;
             int w=worker.worker_id;
@@ -290,9 +327,9 @@ void run_scheduling_pass(sched_algo_t algo){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: %d vs %d running jobs)",id,w,other.worker_id,worker.running_jobs_count,other.running_jobs_count);
             }
 
-            // the checkpoint goes before the job,so it's ready when the job starts
-            send_checkpoint(job,w);
-            send_job_assign(job,w);
+            if(send_job_assign(job,w,1)<0){
+                continue;
+            }
 
             // tell the owner it started,a retried job also shows its attempt
             char msg[100];

@@ -76,12 +76,13 @@ typedef struct job_t {
     int migrate_requested; // 1 between MSG_MIGRATE and the worker's MSG_JOB_COMPLETE
 } job_t;
 
-void queue_init(void);
 int queue_push(unsigned int job_id); // 0 if added, QUEUE_FULL (-2) when full
 int queue_remove(unsigned int job_id); // 0 if removed, -1 if not queued
 int queue_snapshot(unsigned int *out,int max); // copies queued job ids oldest first, returns the count
 void queue_requeue(unsigned int job_id); // puts a job back, never drops it even when full
 void run_scheduling_pass(sched_algo_t algo);
+int send_job_assign(job_t *job,int worker_id,int restore_checkpoint);
+void handle_job_complete(int worker_id,void *payload,uint32_t len);
 
 // global job table, keeps every job so status and logs work after it leaves the queue
 job_t *job_table_register(const job_t *job); // copies the job, gives it the next id, returns the copy

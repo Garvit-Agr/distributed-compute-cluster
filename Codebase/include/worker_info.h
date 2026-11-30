@@ -34,10 +34,6 @@ struct worker_node {
     double cpu_load_pct;
     time_t last_heartbeat;
     int missed_heartbeats; // in a row,MAX_MISSED_HEARTBEATS means DEAD
-
-    // binaries already cached on this worker
-    char cached_shas[MAX_CACHED_BINARIES][SHA_HEX_LEN];
-    int cached_count;
 };
 
 // sets up the empty worker table
@@ -48,9 +44,6 @@ int worker_register(int socket_fd,int cores,int ram_mb,int gpus);
 
 // marks a worker as gone,returns 1 if its jobs must be rescued
 int worker_mark_disconnected(int worker_id);
-
-// copies a qualifying ALIVE worker into out, 0 if found, -1 if none
-int worker_find_match(int cores,int ram_mb,int gpus,struct worker_node *out);
 
 // 0 on success, -1 if not enough free or worker not found
 int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus);
@@ -79,13 +72,10 @@ void warn_worker_jobs(int worker_id,const char *text);
 // puts the jobs of a dead worker back in the queue (job_rescue.c)
 void rescue_dead_worker_jobs(int worker_id);
 
-// least busy ALIVE worker that fits, returns how many fit, runner_up is set if more than 1
-int worker_choose_best(int cores,int ram_mb,int gpus,struct worker_node *best,struct worker_node *runner_up);
-
-// same order as M3,skips exclude_worker_id (>0) unless it's the only one that fits
+// least busy worker that fits,skips exclude_worker_id unless it is the only match
 int worker_choose_best_ex(int cores,int ram_mb,int gpus,const char *sha256_hex,int exclude_worker_id,struct worker_node *best,struct worker_node *runner_up);
 
-// cache_tracker.c: which binaries each worker has cached, its own table so cached_shas above stays unused
+// cache_tracker.c: tracks which binaries each worker has cached
 void cache_tracker_init(void);
 void cache_tracker_set_worker(int worker_id,char shas[][SHA_HEX_LEN],int n); // on register, replaces the list
 void cache_tracker_clear_worker(int worker_id); // worker DEAD or left
