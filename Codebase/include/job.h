@@ -42,7 +42,7 @@ typedef struct job_t {
     uint8_t effective_prio; // after aging, never below 1
     enum job_state_t state;
     uint32_t assigned_worker_id; // 0 while not on a worker
-    int32_t exit_code; // exit code from the worker, 0 until the job ends
+    int32_t exit_code; // >=0 for a normal exit, -1 until then or if killed
     uint32_t retry_count; // attempts used, preemption and migrate don't count
     time_t submit_time;
     time_t queue_enter_time; // aging counts from here

@@ -96,6 +96,7 @@ job_t *job_table_register(const job_t *job){
         exit(1);
     }
     *copy=*job;
+    copy->exit_code=-1;
     copy->log_buf=NULL;
     copy->log_len=0;
     job_count++;
@@ -121,7 +122,11 @@ int job_table_update_state(unsigned int job_id,job_state_t state){
     int result=-1;
     pthread_mutex_lock(&job_table_lock);
     if(job_id >= 1 && job_id <= job_count){
-        job_table[job_id-1]->state=state;
+        job_t *job=job_table[job_id-1];
+        job->state=state;
+        if(state==JOB_QUEUED || state==JOB_RUNNING){
+            job->exit_code=-1;
+        }
         result=0;
     }
     pthread_mutex_unlock(&job_table_lock);
