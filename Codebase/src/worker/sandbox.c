@@ -32,6 +32,27 @@ int detect_and_clamp_resources(int *cores, int *ram_mb)
     return 0;
 }
 
+// nobody's ids, looked up once in the parent: the forked child must not take locks (getpwnam, log_line)
+static int have_nobody=0;
+static uid_t nobody_uid;
+static gid_t nobody_gid;
+
+// called once from main() before any job forks
+void sandbox_init(void){
+    if(geteuid()!=0){
+        log_line("WORKER","WARNING: Not running as root. Jobs will run without privilege-dropping.");
+        return;
+    }
+    struct passwd *pwd=getpwnam("nobody");
+    if(pwd==NULL){
+        log_line("WORKER","Error: no 'nobody' user, jobs can't be sandboxed and will not start");
+        return;
+    }
+    nobody_uid=pwd->pw_uid;
+    nobody_gid=pwd->pw_gid;
+    have_nobody=1;
+}
+
 // 5 step isolation, runs in the child after fork and right before execvp
 // returns 0 if the sandbox is locked, -1 means don't run the job
 int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
@@ -55,36 +76,35 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
         return -1;
     }
 
-    // look up the nobody user
-    struct passwd *pwd = getpwnam("nobody");
-
-    // 2. drop privileges only if launched with sudo
+    // 2. drop privileges only if launched with sudo, ids come from sandbox_init
     if (geteuid() == 0) {
-        if (pwd == NULL)
+        if(!have_nobody){
             return -1;
+        }
         // give folder to nobody, then group before user
-        if (chown(dir_path, pwd->pw_uid, pwd->pw_gid) < 0)
+        if(chown(dir_path,nobody_uid,nobody_gid)<0){
             return -1;
+        }
         // nobody must read the restored state and write new ones
-        if(chown(ckpt_dir,pwd->pw_uid,pwd->pw_gid)<0){
+        if(chown(ckpt_dir,nobody_uid,nobody_gid)<0){
             return -1;
         }
-        if(chown(state_path,pwd->pw_uid,pwd->pw_gid)<0 && errno!=ENOENT){
+        if(chown(state_path,nobody_uid,nobody_gid)<0 && errno!=ENOENT){
             return -1;
         }
-        if (setgid(pwd->pw_gid) < 0)
+        if(setgid(nobody_gid)<0){
             return -1;
-        if (setuid(pwd->pw_uid) < 0)
+        }
+        if(setuid(nobody_uid)<0){
             return -1;
-    } else {
-        log_line("WORKER", "WARNING: Not running as root. Jobs will run without privilege-dropping.");
+        }
     }
 
     struct rlimit rl;
 
-    // 3. cpu time limit, kernel sends SIGXCPU past this
+    // 3. cpu time limit, hard limit 1 s higher so linux sends SIGXCPU first, not SIGKILL
     rl.rlim_cur = req_time_sec;
-    rl.rlim_max = req_time_sec;
+    rl.rlim_max = req_time_sec+1;
     if (setrlimit(RLIMIT_CPU, &rl) < 0)
         return -1;
 

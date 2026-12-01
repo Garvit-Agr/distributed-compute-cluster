@@ -14,6 +14,9 @@
 #include "protocol.h"
 #include "worker_ops.h"
 
+// sandbox.c: looks up nobody and prints the root warning once, before any job forks
+void sandbox_init(void);
+
 // set once the scheduler gives us an id, used as the log tag
 int worker_id = 0;
 char worker_tag[32] = "WORKER";
@@ -411,12 +414,23 @@ static void *heartbeat_thread(void *p){
 }
 
 // scheduler asked to kill a job, the job thread still sends the one final result
+// the job thread may not have forked yet when a cancel, preempt or migrate arrives, so look again for up to 1 s
+static int retry_job_op(int (*op)(int),int job_id){
+    for(int i=0;i<20;i++){
+        if(op(job_id)==0){
+            return 0;
+        }
+        usleep(50000);
+    }
+    return -1;
+}
+
 static void handle_cancel(const void *payload,uint32_t len){
     if(len<sizeof(struct cancel_payload)){
         return;
     }
     const struct cancel_payload *c=payload;
-    if(cancel_running_job(c->job_id)==0){
+    if(retry_job_op(cancel_running_job,c->job_id)==0){
         log_line(worker_tag,"Job %d cancel received, sent SIGKILL.",c->job_id);
     }else{
         log_line(worker_tag,"Job %d cancel received, but it is not running here.",c->job_id);
@@ -429,7 +443,7 @@ static void handle_preempt(const void *payload,uint32_t len){
         return;
     }
     const struct cancel_payload *c=payload;
-    if(preempt_running_job(c->job_id)==0){
+    if(retry_job_op(preempt_running_job,c->job_id)==0){
         log_line(worker_tag,"Job %d preempt received, sent SIGKILL.",c->job_id);
     }else{
         log_line(worker_tag,"Job %d preempt received, but it is not running here.",c->job_id);
@@ -462,7 +476,7 @@ static void handle_migrate(const void *payload,uint32_t len){
         return;
     }
     const struct migrate_req_payload *m=payload;
-    if(migrate_running_job(m->job_id)==0){
+    if(retry_job_op(migrate_running_job,m->job_id)==0){
         log_line(worker_tag,"Job %d migrate received, sent SIGTERM (%d s grace).",m->job_id,MIGRATE_GRACE_SEC);
     }else{
         log_line(worker_tag,"Job %d migrate received, but it is not running here or already stopping.",m->job_id);
@@ -471,8 +485,9 @@ static void handle_migrate(const void *payload,uint32_t len){
 
 int main(int argc, char *argv[])
 {
-    int req_cores = 1;
-    int req_ram = 1024;
+    // 0 means not given, -cores and -ram are required
+    int req_cores = 0;
+    int req_ram = 0;
     int req_gpu = 0;
     int discovery_port = DEFAULT_DISCOVERY_PORT;
     const char *fallback_ip = NULL;
@@ -497,7 +512,17 @@ int main(int argc, char *argv[])
                 fallback_ip = argv[i];
             else if (fallback_port == 0)
                 fallback_port = atoi(argv[i]);
+        } else {
+            // unknown flag, or a flag missing its value
+            req_cores=0;
+            break;
         }
+    }
+
+    // missing, zero, negative or non-numeric values all end up below 1
+    if(req_cores<1 || req_ram<1 || req_gpu<0){
+        fprintf(stderr,"Usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n",argv[0]);
+        return 1;
     }
 
     detect_and_clamp_resources(&req_cores, &req_ram);
@@ -506,6 +531,9 @@ int main(int argc, char *argv[])
     worker_cache_init();
 
     log_line("WORKER", "Booting with %d cores, %dMB RAM, %d GPU", req_cores, req_ram, req_gpu);
+
+    // root warning and nobody lookup once here, never in a forked child
+    sandbox_init();
 
     // sending on a dead socket must return an error, not kill the whole worker
     signal(SIGPIPE,SIG_IGN);
@@ -567,8 +595,6 @@ int main(int argc, char *argv[])
 
         log_line(worker_tag, "Registered successfully. ID: %d. Capacity: %d Cores, %dMB RAM, %d GPU.",
                  worker_id, req_cores, req_ram, req_gpu);
-        log_line(worker_tag, "Waiting for jobs...");
-
         // start heartbeats for this connection
         struct heartbeat_arg hb_arg={sched_fd,req_cores};
         pthread_t hb_tid;
@@ -577,6 +603,10 @@ int main(int argc, char *argv[])
         if(!hb_started){
             heartbeat_on=0;
             log_line(worker_tag,"Error: could not start the heartbeat thread");
+            log_line(worker_tag,"Waiting for jobs...");
+        }else{
+            // same wording as the spec's example
+            log_line(worker_tag,"Heartbeat active. Waiting for jobs...");
         }
 
         // inner loop: jobs get their own thread, cancels kill a running job, recv_packet<0 means the link is gone
@@ -620,7 +650,10 @@ int main(int argc, char *argv[])
         pthread_mutex_lock(&pid_lock);
         for(int i=0;i<MAX_ACTIVE_JOBS;i++){
             if(active_pids[i]>0){
-                kill(active_pids[i],SIGKILL);
+                // whole group, so anything the job forked dies too
+                if(kill(-active_pids[i],SIGKILL)<0){
+                    kill(active_pids[i],SIGKILL);
+                }
                 active_pids[i]=0;
                 killed++;
             }

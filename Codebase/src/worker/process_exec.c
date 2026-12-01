@@ -262,7 +262,10 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
         }
         if(reason!=KILL_NONE){
             set_kill_reason(job->job_id,reason);
-            kill(pid,SIGKILL);
+            // whole group, so anything the job forked dies too
+            if(kill(-pid,SIGKILL)<0){
+                kill(pid,SIGKILL);
+            }
             while(waitpid(pid,&status,0)==-1 && errno==EINTR){
             }
             break;
@@ -357,7 +360,10 @@ int cancel_running_job(int job_id){
             // mark first, so the job thread sees the reason even if the child dies instantly
             active_jobs[i].kill_reason=KILL_CANCELLED;
             pid_t target_pid=active_jobs[i].pid;
-            kill(target_pid,SIGKILL);
+            // whole group, like preempt and migrate
+            if(kill(-target_pid,SIGKILL)<0){
+                kill(target_pid,SIGKILL);
+            }
             pthread_mutex_unlock(&active_jobs_lock);
             return 0;
         }
