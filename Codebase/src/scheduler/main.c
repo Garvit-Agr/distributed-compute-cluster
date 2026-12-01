@@ -2,11 +2,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
-<<<<<<< Updated upstream
-#include <sys/stat.h>
 #include <sys/time.h>
-=======
->>>>>>> Stashed changes
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
@@ -320,15 +316,9 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         if(job->cancelled_by[0]=='\0'){
             strcpy(job->cancelled_by,job->owner);
         }
-<<<<<<< Updated upstream
-        job_table_update_state(id,JOB_CANCELLED);
-        // RUNNING -> CANCELLED was already logged when the kill went out
-        log_line("SCHEDULER","Job %u stopped on Worker %d (cancelled by %s)",id,worker_id,job->cancelled_by);
-=======
         job->state=JOB_CANCELLED;
         pthread_mutex_unlock(&job_table_lock);
-        log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
->>>>>>> Stashed changes
+        log_line("SCHEDULER","Job %u stopped on Worker %d (cancelled by %s)",id,worker_id,job->cancelled_by);
         sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
     }
     else if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
