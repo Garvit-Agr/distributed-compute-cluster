@@ -2,13 +2,15 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+<<<<<<< Updated upstream
 #include <sys/stat.h>
 #include <sys/time.h>
+=======
+>>>>>>> Stashed changes
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
 #include "worker_info.h"
-#include "worker_ops.h"
 
 // filled in from the command line
 int tcp_port=0;
@@ -17,6 +19,7 @@ sched_algo_t scheduler_algo=ALGO_FIFO;
 
 // from client_requests.c
 extern pthread_mutex_t clients_lock;
+extern pthread_mutex_t job_table_lock;
 
 // reads ./scheduler <port> <FIFO|PRIORITY> [-discovery-port <port>],0 if ok,-1 if not
 int parse_args(int argc,char *argv[]){
@@ -112,23 +115,11 @@ void handle_job_submit(int fd,void *payload,uint32_t len){
     struct submit_ack_payload ack={0};
     find_username(fd,job.owner);
     if(req->binary_path[0]=='\0' || memchr(req->binary_path,'\0',sizeof(req->binary_path))==NULL){
-        ack.status=BINARY_UNREADABLE;
+        ack.status=INVALID_BINARY_PATH;
         send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
         return;
     }
     strcpy(job.binary_path,req->binary_path);
-    job.is_path_cmd=is_path_command(job.binary_path);
-    // reject bad files before creating either a job or a cron template
-    if(job.is_path_cmd==0){
-        struct stat file;
-        if(access(job.binary_path,R_OK)!=0 || stat(job.binary_path,&file)!=0 ||
-           !S_ISREG(file.st_mode) || file.st_size<=0 ||
-           compute_file_sha256(job.binary_path,job.sha256_hex)!=0){
-            ack.status=BINARY_UNREADABLE;
-            send_packet(fd,MSG_JOB_SUBMIT_ACK,&ack,sizeof(ack));
-            return;
-        }
-    }
     job.req_cores=req->cores;
     job.req_ram_mb=req->ram_mb;
     job.req_gpus=req->gpus;
@@ -262,8 +253,10 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     }
     struct job_complete_payload *done=payload;
     job_t *job=job_table_lookup(done->job_id);
+    pthread_mutex_lock(&job_table_lock);
     // a late reply from a worker that lost this job (it was declared DEAD) is ignored
     if(job==NULL || job->state!=JOB_RUNNING || (int)job->assigned_worker_id!=worker_id){
+        pthread_mutex_unlock(&job_table_lock);
         return;
     }
 
@@ -286,11 +279,14 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     unsigned int id=job->job_id;
 
     // stopped for migrate: back to the queue,not a failed attempt,the pass skips the worker it left
-    if(done->was_migrated==1){
+    if(done->was_migrated==1 && job->cancel_requested==0 && done->was_cancelled==0){
         job->assigned_worker_id=0;
         job->fail_reason[0]='\0';
-        job_table_update_state(id,JOB_QUEUED);
+        job->exit_code=-1;
+        job->queue_enter_time=time(NULL);
+        job->state=JOB_QUEUED;
         queue_requeue(id);
+        pthread_mutex_unlock(&job_table_lock);
         log_line("SCHEDULER","Job %u RUNNING -> QUEUED (migrated off Worker %d)",id,worker_id);
         int num=0;
         uint32_t size=0;
@@ -307,11 +303,14 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
     }
 
     // killed to make room for a priority 1 job: back to the queue,not a failed attempt
-    if(done->was_preempted==1){
+    if(done->was_preempted==1 && job->cancel_requested==0 && done->was_cancelled==0){
         job->assigned_worker_id=0;
         job->fail_reason[0]='\0';
-        job_table_update_state(id,JOB_QUEUED);
+        job->exit_code=-1;
+        job->queue_enter_time=time(NULL);
+        job->state=JOB_QUEUED;
         queue_requeue(id);
+        pthread_mutex_unlock(&job_table_lock);
         log_line("SCHEDULER","Job %u RUNNING -> QUEUED (preempted for Job %u)",id,job->held_for);
         sprintf(text,"[Event] Job %u was preempted by Job %u and moved back to QUEUED.\n",id,job->held_for);
         push_event(job->owner,text);
@@ -321,19 +320,27 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         if(job->cancelled_by[0]=='\0'){
             strcpy(job->cancelled_by,job->owner);
         }
+<<<<<<< Updated upstream
         job_table_update_state(id,JOB_CANCELLED);
         // RUNNING -> CANCELLED was already logged when the kill went out
         log_line("SCHEDULER","Job %u stopped on Worker %d (cancelled by %s)",id,worker_id,job->cancelled_by);
+=======
+        job->state=JOB_CANCELLED;
+        pthread_mutex_unlock(&job_table_lock);
+        log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
+>>>>>>> Stashed changes
         sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
     }
     else if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
         job->fail_reason[0]='\0';
-        job_table_update_state(id,JOB_COMPLETED);
+        job->state=JOB_COMPLETED;
+        pthread_mutex_unlock(&job_table_lock);
         log_line("SCHEDULER","Job %u RUNNING -> COMPLETED",id);
         sprintf(text,"[Event] Job %u COMPLETED (exit code 0)\n",id);
     }
     else{
-        job_table_update_state(id,JOB_FAILED);
+        job->state=JOB_FAILED;
+        pthread_mutex_unlock(&job_table_lock);
         log_line("SCHEDULER","Job %u RUNNING -> FAILED (%s)",id,job->fail_reason);
         sprintf(text,"[Event] Job %u FAILED. Reason: %s\n",id,job->fail_reason);
     }

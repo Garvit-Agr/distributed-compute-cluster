@@ -3,6 +3,7 @@
 #include "protocol.h"
 #include "job.h"
 #include "worker_info.h"
+#include "worker_ops.h"
 
 // only one pass runs at a time,so a job never gets two workers
 pthread_mutex_t pass_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -14,9 +15,8 @@ extern pthread_mutex_t job_table_lock;
 int worker_total_cores(void);
 int worker_get_alive(int worker_id,struct worker_node *out);
 
-// last quota skip we logged,so the same pair isn't logged every second
-unsigned int last_skipped=0;
-unsigned int last_favored=0;
+// from queue.c
+int record_quota_skip(job_t *job,unsigned int favored);
 
 // cores held by this user's RUNNING jobs
 int user_cores(const char *owner){
@@ -54,37 +54,59 @@ static int fail_assignment(job_t *job,int worker_id,const char *reason){
     return -1;
 }
 
-// sends the job to its worker,the binary bytes go right after it
-int send_job_assign(job_t *job,int worker_id,int restore_checkpoint){
-    struct job_assign_payload head={0};
-    char *bin=NULL;
-    uint32_t size=0;
-
-    // PATH commands like ls send no bytes
-    head.is_path_cmd=job->is_path_cmd;
-    strcpy(head.sha256_hex,job->sha256_hex);
-    if(head.is_path_cmd==0 && job->sha256_hex[0]!='\0' && cache_tracker_has_sha(worker_id,job->sha256_hex)==1){
-        // the worker has it already: send only the hash
-        head.is_cached=1;
-        log_line("SCHEDULER","Job %u: %s already cached (sha %.8s...) on Worker %d, not sending",job->job_id,job->binary_path,job->sha256_hex,worker_id);
+// reuse the file hasher on a private snapshot of the transfer bytes
+static void hash_assignment(const char *bin,uint32_t size,char *sha){
+    char path[]="/tmp/osn_dispatch_XXXXXX";
+    int fd=mkstemp(path);
+    if(fd<0){
+        return;
     }
-    else if(head.is_path_cmd==0){
-        if(read_binary_file(job->binary_path,&bin,&size)<0 || size==0 ||
-           size>UINT32_MAX-sizeof(head)){
-            free(bin);
-            return fail_assignment(job,worker_id,"Executable is unreadable, empty, or too large");
+    FILE *file=fdopen(fd,"wb");
+    if(file!=NULL){
+        size_t written=fwrite(bin,1,size,file);
+        if(fclose(file)==0 && written==size){
+            compute_file_sha256(path,sha);
         }
     }
-    head.job_id=job->job_id;
-    head.preemptible=job->preemptible;
-    strncpy(head.binary_name,job->binary_path,255);
-    head.ram_mb=job->req_ram_mb;
-    head.time_sec=job->time_limit_sec;
-    head.binary_size=size;
+    else{
+        close(fd);
+    }
+    unlink(path);
+}
 
+// hash the same bytes we will send, even if the file changed while queued
+static char *prepare_assignment(job_t *job,struct job_assign_payload *head){
+    head->job_id=job->job_id;
+    head->preemptible=job->preemptible;
+    strcpy(head->binary_name,job->binary_path);
+    head->ram_mb=job->req_ram_mb;
+    head->time_sec=job->time_limit_sec;
+    head->is_path_cmd=1;
+
+    char *bin=NULL;
+    uint32_t size=0;
+    if(!is_path_command(job->binary_path) &&
+       read_binary_file(job->binary_path,&bin,&size)==0 &&
+       size>0 && size<=UINT32_MAX-sizeof(*head)){
+        head->is_path_cmd=0;
+        head->binary_size=size;
+        hash_assignment(bin,size,head->sha256_hex);
+        return bin;
+    }
+    free(bin);
+    return NULL;
+}
+
+// the binary bytes go right after the header unless the worker has them
+static int send_prepared_assignment(job_t *job,int worker_id,struct job_assign_payload head,
+                           const char *bin,int restore_checkpoint){
+    if(restore_checkpoint && cache_tracker_has_sha(worker_id,head.sha256_hex)){
+        head.is_cached=1;
+        head.binary_size=0;
+    }
+    uint32_t size=head.binary_size;
     char *packet=malloc(sizeof(head)+size);
     if(packet==NULL){
-        free(bin);
         return fail_assignment(job,worker_id,"Could not allocate the job assignment");
     }
     memcpy(packet,&head,sizeof(head));
@@ -96,17 +118,25 @@ int send_job_assign(job_t *job,int worker_id,int restore_checkpoint){
     }
     int sent=worker_send(worker_id,MSG_JOB_ASSIGN,packet,sizeof(head)+size);
     free(packet);
-    free(bin);
     if(sent<0){
         return -1; // a disconnected worker's jobs are requeued by worker rescue
     }
-    if(size>0){
-        log_line("SCHEDULER","Job %u: sent %s (%u bytes, sha %.8s...) -> Worker %d",job->job_id,job->binary_path,size,job->sha256_hex,worker_id);
-        if(job->sha256_hex[0]!='\0'){
-            cache_tracker_add_sha(worker_id,job->sha256_hex);
-        }
+    if(head.is_cached){
+        log_line("SCHEDULER","Job %u: %s already cached (sha %.8s...) on Worker %d, not sending",job->job_id,job->binary_path,head.sha256_hex,worker_id);
+    }
+    else if(size>0){
+        log_line("SCHEDULER","Job %u: sent %s (%u bytes, sha %.8s...) -> Worker %d",job->job_id,job->binary_path,size,head.sha256_hex,worker_id);
+        cache_tracker_add_sha(worker_id,head.sha256_hex);
     }
     return 0;
+}
+
+int send_job_assign(job_t *job,int worker_id,int restore_checkpoint){
+    struct job_assign_payload head={0};
+    char *bin=prepare_assignment(job,&head);
+    int result=send_prepared_assignment(job,worker_id,head,bin,restore_checkpoint);
+    free(bin);
+    return result;
 }
 
 // sends the job's latest checkpoint to its new worker,nothing if it has none
@@ -183,7 +213,8 @@ int pick_victims(job_t *p1,int worker_id,job_t **victims){
     unsigned int id=1;
     job_t *job=job_table_lookup(id);
     while(job!=NULL){
-        if(job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id && job->preemptible==1 && job->base_prio>1 && n<64){
+        if(job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id && job->preemptible==1 && job->base_prio>1 && job->held_for==0 &&
+           job->cancel_requested==0 && job->migrate_requested==0 && n<64){
             int j=n;
             while(j>0 && kill_first(job,victims[j-1])==1){
                 victims[j]=victims[j-1];
@@ -212,13 +243,13 @@ int pick_victims(job_t *p1,int worker_id,job_t **victims){
 }
 
 // a priority 1 job found no worker: kill just enough preemptible jobs on one worker to make room
-void try_preempt(job_t *p1){
+int try_preempt(job_t *p1){
     // kills for this job are already on their way,wait for them instead of killing more
     unsigned int id=1;
     job_t *job=job_table_lookup(id);
     while(job!=NULL){
         if(job->state==JOB_RUNNING && job->held_for==p1->job_id){
-            return;
+            return 1;
         }
         id++;
         job=job_table_lookup(id);
@@ -233,21 +264,30 @@ void try_preempt(job_t *p1){
             int worker_id=job->assigned_worker_id;
             int n=pick_victims(p1,worker_id,victims);
             if(n>0){
+                int sent=0;
                 for(int i=0;i<n;i++){
                     struct cancel_payload kill={0};
                     kill.job_id=victims[i]->job_id;
                     pthread_mutex_lock(&job_table_lock);
                     victims[i]->held_for=p1->job_id;
                     pthread_mutex_unlock(&job_table_lock);
-                    worker_send(worker_id,MSG_PREEMPT_KILL,&kill,sizeof(kill));
-                    log_line("SCHEDULER","Job %u preempted for Job %u (kill sent to Worker %d)",victims[i]->job_id,p1->job_id,worker_id);
+                    if(worker_send(worker_id,MSG_PREEMPT_KILL,&kill,sizeof(kill))==0){
+                        sent=1;
+                        log_line("SCHEDULER","Job %u preempted for Job %u (kill sent to Worker %d)",victims[i]->job_id,p1->job_id,worker_id);
+                    }
+                    else{
+                        pthread_mutex_lock(&job_table_lock);
+                        victims[i]->held_for=0;
+                        pthread_mutex_unlock(&job_table_lock);
+                    }
                 }
-                return;
+                return sent;
             }
         }
         id++;
         job=job_table_lookup(id);
     }
+    return 0;
 }
 
 // goes over the queue in order and gives each job a worker with room for it
@@ -279,18 +319,27 @@ void run_scheduling_pass(sched_algo_t algo){
         if(user_cores(job->owner)*2>total){
             unsigned int favored=other_user_job(ids,count,job->owner,total);
             if(favored!=0){
-                if(job->job_id!=last_skipped || favored!=last_favored){
+                if(record_quota_skip(job,favored)){
                     job_t *f=job_table_lookup(favored);
                     log_line("SCHEDULER","Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",job->job_id,job->owner,favored,f->owner);
-                    last_skipped=job->job_id;
-                    last_favored=favored;
                 }
                 continue;
             }
         }
 
+        record_quota_skip(job,0);
+
         // match and choose: the least busy worker with room (not the one it migrated off),then reserve its resources
-        int fits=worker_choose_best_ex(job->req_cores,job->req_ram_mb,job->req_gpus,job->sha256_hex,job->migrated_from,&worker,&other);
+        int fits=worker_choose_best_ex(job->req_cores,job->req_ram_mb,job->req_gpus,NULL,job->migrated_from,&worker,&other);
+        struct job_assign_payload head={0};
+        char *bin=NULL;
+        if(fits>0){
+            bin=prepare_assignment(job,&head);
+            if(head.sha256_hex[0]!='\0'){
+                fits=worker_choose_best_ex(job->req_cores,job->req_ram_mb,job->req_gpus,head.sha256_hex,job->migrated_from,&worker,&other);
+            }
+        }
+
         int found=-1;
         if(fits>0){
             found=worker_allocate_resources(worker.worker_id,job->req_cores,job->req_ram_mb,job->req_gpus);
@@ -315,7 +364,7 @@ void run_scheduling_pass(sched_algo_t algo){
             else if(worker.running_jobs_count==0 && other.running_jobs_count>0){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: idle vs busy)",id,w,other.worker_id);
             }
-            else if(cache_tracker_has_sha(w,job->sha256_hex)==1 && cache_tracker_has_sha(other.worker_id,job->sha256_hex)==0){
+            else if(cache_tracker_has_sha(w,head.sha256_hex)==1 && cache_tracker_has_sha(other.worker_id,head.sha256_hex)==0){
                 const char *group="both busy";
                 if(worker.running_jobs_count==0){
                     group="both idle";
@@ -329,7 +378,9 @@ void run_scheduling_pass(sched_algo_t algo){
                 log_line("SCHEDULER","Job %u -> Worker %d (chosen over %d: %d vs %d running jobs)",id,w,other.worker_id,worker.running_jobs_count,other.running_jobs_count);
             }
 
-            if(send_job_assign(job,w,1)<0){
+            int sent=send_prepared_assignment(job,w,head,bin,1);
+            free(bin);
+            if(sent<0){
                 continue;
             }
 
@@ -345,10 +396,8 @@ void run_scheduling_pass(sched_algo_t algo){
         }
         else{
             // no match: a priority 1 job may preempt,and FIFO waits until the head fits
-            if(job->base_prio==1){
-                try_preempt(job);
-            }
-            if(algo==ALGO_FIFO){
+            free(bin);
+            if((job->base_prio==1 && try_preempt(job)) || algo==ALGO_FIFO){
                 break;
             }
         }

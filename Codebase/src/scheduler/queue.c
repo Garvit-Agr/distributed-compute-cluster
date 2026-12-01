@@ -79,15 +79,30 @@ job_t **job_table=NULL;
 unsigned int job_count=0;
 pthread_mutex_t job_table_lock = PTHREAD_MUTEX_INITIALIZER;
 
+struct job_record {
+    job_t job;
+    unsigned int quota_favored_job;
+};
+
+// called only by the scheduling pass, with a job from the table
+int record_quota_skip(job_t *job,unsigned int favored){
+    struct job_record *record=(struct job_record *)job;
+    int changed=record->quota_favored_job!=favored;
+    record->quota_favored_job=favored;
+    return changed;
+}
+
 // stores a copy,gives it the next job id and returns the copy
 job_t *job_table_register(const job_t *job){
     pthread_mutex_lock(&job_table_lock);
-    job_t *copy=malloc(sizeof(job_t));
+    struct job_record *record=malloc(sizeof(*record));
     job_table=realloc(job_table,(job_count+1)*sizeof(job_t *));
-    if(copy==NULL || job_table==NULL){
+    if(record==NULL || job_table==NULL){
         printf("Out of memory\n");
         exit(1);
     }
+    record->quota_favored_job=0;
+    job_t *copy=&record->job;
     *copy=*job;
     copy->exit_code=-1;
     copy->log_buf=NULL;
@@ -117,6 +132,9 @@ int job_table_update_state(unsigned int job_id,job_state_t state){
     if(job_id >= 1 && job_id <= job_count){
         job_t *job=job_table[job_id-1];
         job->state=state;
+        if(state==JOB_QUEUED){
+            job->queue_enter_time=time(NULL);
+        }
         if(state==JOB_QUEUED || state==JOB_RUNNING){
             job->exit_code=-1;
         }
