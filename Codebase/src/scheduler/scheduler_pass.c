@@ -252,7 +252,9 @@ void try_preempt(job_t *p1){
 
 // goes over the queue in order and gives each job a worker with room for it
 void run_scheduling_pass(sched_algo_t algo){
-    pthread_mutex_lock(&pass_lock);
+    if(pthread_mutex_trylock(&pass_lock)!=0){
+        return; // a pass is already running,the 1 s tick tries again
+    }
     unsigned int ids[MAX_QUEUE_SIZE];
     int count=order_queued_jobs(algo,ids,MAX_QUEUE_SIZE);
     int total=worker_total_cores();

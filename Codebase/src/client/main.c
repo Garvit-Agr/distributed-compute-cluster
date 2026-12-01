@@ -111,6 +111,7 @@ int main(int argc, char **argv) {
     // one command per line till stdin ends (ctrl+d)
     char line[512];
     while (1) {
+        logs_mid=0; // back at a prompt
         printf("client> ");
         fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) {

@@ -178,6 +178,7 @@ int dependency_register_job(job_t *job,const struct job_submit_payload *req){
     // rejected or no room,the id stays used but the job never runs
     if(result==DEP_NOT_FOUND || result==QUEUE_FULL){
         job->state=JOB_FAILED;
+        job->group_id=0; // it never ran,so -depends-on g<id> shouldn't wait on it
         snprintf(job->fail_reason,sizeof(job->fail_reason),"Rejected: %s",result==QUEUE_FULL ? "queue full" : why); // so status says why
     }
     pthread_mutex_unlock(&job_table_lock);

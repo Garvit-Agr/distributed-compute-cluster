@@ -6,13 +6,16 @@ int validate_username(const char *username);
 
 extern volatile int logs_job; // job id of the latest logs request, ctrl+c sets it to -1 so the listener drops the rest of the stream
 
-// logs and migrate replies don't carry the job id, but they come back in the order we sent the requests
+// log output is on screen with no client> after it: 0 no, 1 at a line start, 2 in the middle of a line
+extern volatile int logs_mid;
+
+// migrate replies don't carry the job id, but they come back in the order we sent the requests
 // so commands.c pushes the id before sending and the listener pops the oldest one when the reply comes
 struct pending_ids {
     int ids[32];
     int head, count;
 };
-extern struct pending_ids logs_pending, migrate_pending;
+extern struct pending_ids migrate_pending;
 void pending_push(struct pending_ids *q, int id);
 int pending_pop(struct pending_ids *q); // oldest id, 0 if nothing is pending
 void pending_undo(struct pending_ids *q); // drops the newest one, for a request that never got sent

@@ -106,11 +106,8 @@ void handle_user_command(const char *cmd_line, int server_fd) {
         if (sscanf(cmd_line, "logs %d", &p.job_id)!=1 || p.job_id<=0) printf("usage: logs <job_id> [-f]\n");
         else {
             p.follow=strstr(cmd_line, "-f")!=NULL; // -f anywhere on the line means follow
-            if (logs_job==-1) pending_clear(&logs_pending); // after ctrl+c the stopped follow may never send its eof
             logs_job=p.job_id;
-            pending_push(&logs_pending, p.job_id); // before sending, the reply can beat us otherwise
             r=send_packet(server_fd, MSG_LOGS_REQ, &p, sizeof(p));
-            if (r<0) pending_undo(&logs_pending);
         }
     }
     else if (!strcmp(word, "submit")) {
@@ -178,7 +175,7 @@ void print_status_reply(const struct status_resp_payload *r) {
         printf("  - Peak RAM: %" PRIu64 "MB\n", r->peak_ram_mb);
         printf("  - Page Faults: %" PRIu64 "\n", r->page_faults);
         printf("  - CPU Time: %.1fs\n", r->cpu_time_ms/1000.0);
-        if (r->state==JOB_COMPLETED || r->state==JOB_FAILED) printf("  - Exit Code: %d\n", r->exit_code);
+        if ((r->state==JOB_COMPLETED || r->state==JOB_FAILED) && r->exit_code>=0) printf("  - Exit Code: %d\n", r->exit_code); // a signal leaves -1, the reason below names it
     }
     if (r->fail_reason[0]) printf("  - Reason: %.*s\n", (int)sizeof(r->fail_reason), r->fail_reason); // %.*s stops at the array end even without a 0
     if (r->ckpt_num>0) printf("  - Checkpoint: #%d (%u bytes, %ds ago)\n", r->ckpt_num, r->ckpt_size, r->ckpt_age_sec); // left out if it never checkpointed

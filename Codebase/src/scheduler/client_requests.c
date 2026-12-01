@@ -29,10 +29,10 @@ struct client_session clients[MAX_CLIENTS];
 int client_count=0;
 pthread_mutex_t clients_lock=PTHREAD_MUTEX_INITIALIZER;
 
-// sends output to clients following this job,caller holds clients_lock
+// sends output to clients following this job,caller holds clients_lock. the last packet carries the job id so the client can print the footer
 void send_to_followers(int job_id,const char *data,int len,int is_eof){
     static struct logs_reply reply; // 64 KB,static so it's not on the thread's stack,clients_lock keeps it to one thread at a time
-    reply.head.is_eof=is_eof;
+    reply.head.is_eof=is_eof==1 ? job_id : 0;
     memcpy(reply.data,data,len);
     for(int i=0;i<client_count;i++){
         if(clients[i].follow_job==job_id){
@@ -132,22 +132,30 @@ void handle_logs(int fd,void *payload,uint32_t len){
     struct logs_req_payload *req=payload;
 
     static struct logs_reply reply; // 64 KB,static so it's not on the thread's stack,only used under clients_lock
-    reply.head.is_eof=1;
+    reply.head.is_eof=req->follow==1 ? req->job_id : -1; // job id = footer after it,-1 = plain logs,0 = more is coming
     pthread_mutex_lock(&clients_lock);
     job_t *job=job_table_lookup(req->job_id);
     pthread_mutex_lock(&job_table_lock); // other threads change the state,read it under the lock
     int ended=job==NULL || job->state==JOB_COMPLETED || job->state==JOB_FAILED || job->state==JOB_CANCELLED || job->state==JOB_FAILED_PERMANENT;
     pthread_mutex_unlock(&job_table_lock);
     // -f on a job that hasn't ended (waiting,queued,running or lost on its way back),this client keeps getting its output
-    if(req->follow==1 && !ended){
+    int follow=req->follow==1 && !ended;
+    if(follow){
         reply.head.is_eof=0;
-        for(int i=0;i<client_count;i++){
-            if(clients[i].fd==fd){
-                clients[i].follow_job=req->job_id;
+    }
+    for(int i=0;i<client_count;i++){
+        if(clients[i].fd==fd){
+            clients[i].follow_job=follow ? req->job_id : 0; // any new logs ends an older follow
+            if(follow){
+                log_line("SCHEDULER","Client '%s' following Job %d logs",clients[i].username,req->job_id);
             }
         }
     }
     int log_len=job_copy_log(req->job_id,reply.data);
+    if(job==NULL){
+        reply.head.is_eof=-1;
+        log_len=sprintf(reply.data,"[Client] Error: Job %d does not exist.\n",req->job_id);
+    }
     send_packet(fd,MSG_LOGS_RESP,&reply,sizeof(reply.head)+log_len);
     pthread_mutex_unlock(&clients_lock);
 }
@@ -187,12 +195,6 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         pthread_mutex_unlock(&pass_lock);
         snprintf(resp.message,sizeof(resp.message),"Job %d does not exist",id);
     }
-    else if(strcmp(job->owner,user)!=0){
-        // only the owner can cancel,same rule as cancel-cron
-        pthread_mutex_unlock(&job_table_lock);
-        pthread_mutex_unlock(&pass_lock);
-        snprintf(resp.message,sizeof(resp.message),"Permission denied: job %d belongs to another user",id);
-    }
     else if(job->state==JOB_QUEUED || job->state==JOB_WAITING){
         const char *from=job->state==JOB_QUEUED ? "QUEUED" : "WAITING";
         queue_remove(id); // -1 just means it wasn't in the queue,a waiting job isn't
@@ -223,7 +225,7 @@ void handle_cancel(int fd,void *payload,uint32_t len){
         pthread_mutex_unlock(&pass_lock);
 
         if(sent<0) log_line("SCHEDULER","Job %d cancel requested by %s,worker %d unreachable",id,user,worker_id);
-        else log_line("SCHEDULER","Job %d cancel requested by %s,kill sent to worker %d",id,user,worker_id); // still RUNNING here,main.c logs the real -> CANCELLED once the worker reports back
+        else log_line("SCHEDULER","Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",id,user); // the spec's line,the state itself changes once the worker reports back
 
         resp.ok=1;
         snprintf(resp.message,sizeof(resp.message),"Cancel sent for job %d",id);

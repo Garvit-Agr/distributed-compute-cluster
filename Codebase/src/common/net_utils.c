@@ -7,8 +7,10 @@
 
 #include "protocol.h"
 
-// one packet at a time, so log chunks and reports from different threads never mix on a socket
-static pthread_mutex_t send_lock=PTHREAD_MUTEX_INITIALIZER;
+// one packet at a time per socket, so log chunks and reports from different threads never mix on it
+// one lock each, a stuck socket shouldn't block sends on the others. [0 ... n] sets every element
+#define MAX_FDS 1024
+static pthread_mutex_t send_lock[MAX_FDS]={[0 ... MAX_FDS-1]=PTHREAD_MUTEX_INITIALIZER};
 
 // keeps sending till every byte is out, a signal interrupt just retries
 int send_all(int fd, const void *buf, size_t len) {
@@ -51,10 +53,12 @@ int send_packet(int fd, uint32_t type, const void *payload, uint32_t len) {
     hdr.payload_len=htonl(len);
 
     int ret=0;
-    pthread_mutex_lock(&send_lock);
+    if (fd<0 || fd>=MAX_FDS) return -1;
+    pthread_mutex_lock(&send_lock[fd]);
     if (send_all(fd, &hdr, sizeof(hdr))<0) ret=-1;
     else if (len>0 && send_all(fd, payload, len)<0) ret=-1;
-    pthread_mutex_unlock(&send_lock); // unlocked on the failure path too
+    if (ret<0) shutdown(fd, SHUT_RDWR); // half a packet may be out, the socket is useless now. this wakes its reader, which cleans up
+    pthread_mutex_unlock(&send_lock[fd]); // unlocked on the failure path too
     return ret;
 }
 

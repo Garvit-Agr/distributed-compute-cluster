@@ -12,7 +12,8 @@
 #include "client_ops.h"
 
 volatile int logs_job; // job id of the latest logs request, -1 after ctrl+c
-struct pending_ids logs_pending, migrate_pending;
+volatile int logs_mid;
+struct pending_ids migrate_pending;
 static pthread_mutex_t pending_lock=PTHREAD_MUTEX_INITIALIZER; // main pushes, the listener pops
 
 // if 32 are already waiting the oldest gets overwritten, that many unanswered requests never happens
@@ -88,7 +89,9 @@ static void show_packet(struct msg_header *hdr, void *payload) {
         struct logs_resp_payload *p=payload;
         int n=hdr->payload_len-sizeof(*p); // the raw log bytes come right after the struct
         if (n>0) printf("%.*s", n, (char *)payload+sizeof(*p)); // %.*s takes the length first, then the bytes
-        if (p->is_eof) printf("-- Job %d finished --\n", pending_pop(&logs_pending)); // only the eof ends a request, chunks before it don't pop
+        if (n>0) logs_mid=((char *)payload)[hdr->payload_len-1]=='\n' ? 1 : 2;
+        if (p->is_eof!=0 && logs_mid==2) printf("\n"); // the output didn't end its last line
+        if (p->is_eof>0) printf("-- Job %d finished --\n", p->is_eof); // job we followed ended, -1 means a plain logs reply is done
     }
 }
 
@@ -105,8 +108,8 @@ struct listener_ctx {
 static void reconnect_to_scheduler(struct listener_ctx *ctx) {
     printf("\r\033[K[Client] Scheduler disconnected. Attempting to reconnect...\n");
     close(*ctx->fd_ptr); // the old socket is dead, give the fd back
-    pending_clear(&logs_pending); // replies to the old connection's requests are never coming
-    pending_clear(&migrate_pending);
+    logs_mid=0;
+    pending_clear(&migrate_pending); // replies to the old connection's requests are never coming
 
     int said_fallback=0;
     while (1) {
@@ -165,9 +168,15 @@ static void *listener_main(void *arg) {
             free(payload);
             continue;
         }
-        printf("\r\033[K"); // \r goes to column 0 and \033[K clears the line, so this does not land on a half typed command
+        int chunk=hdr.type==MSG_LOGS_RESP && payload && ((struct logs_resp_payload *)payload)->is_eof==0; // more output is coming
+        if (logs_mid==0) printf("\r\033[K"); // \r goes to column 0 and \033[K clears the line, so this does not land on a half typed command
+        else if (logs_mid==2 && hdr.type!=MSG_LOGS_RESP) printf("\n"); // an event in the middle of a log line gets its own line
         show_packet(&hdr, payload);
-        printf("client> ");
+        if (!chunk) {
+            printf("client> ");
+            logs_mid=0;
+        }
+        else if (logs_mid==0) logs_mid=1; // following, but nothing printed yet
         fflush(stdout);
         free(payload); // recv_packet malloc'd it, free(NULL) is fine when there was no payload
     }

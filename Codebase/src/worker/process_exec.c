@@ -203,6 +203,7 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     snprintf(log_path,sizeof(log_path),"/tmp/osn_job_%d/output.log",job->job_id);
 
     log_line(worker_tag,"Job %d ASSIGNED, forking...",job->job_id);
+    unlink(log_path); // a rescued job on the same machine left its old output here,the streamer would send that again
     pid_t pid=spawn_sandboxed_job(job,bin_path);
     if(pid<0){
         done.exit_code=-1;

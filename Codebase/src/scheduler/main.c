@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include "common.h"
 #include "protocol.h"
 #include "job.h"
@@ -321,7 +322,8 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
             strcpy(job->cancelled_by,job->owner);
         }
         job_table_update_state(id,JOB_CANCELLED);
-        log_line("SCHEDULER","Job %u RUNNING -> CANCELLED (requested by %s)",id,job->cancelled_by);
+        // RUNNING -> CANCELLED was already logged when the kill went out
+        log_line("SCHEDULER","Job %u stopped on Worker %d (cancelled by %s)",id,worker_id,job->cancelled_by);
         sprintf(text,"[Event] Job %u RUNNING -> CANCELLED (requested by %s).\n",id,job->cancelled_by);
     }
     else if(done->exit_code==0 && done->term_signal==0 && done->timed_out==0){
@@ -492,6 +494,8 @@ int main(int argc,char *argv[]){
         if(fd==-1){
             continue;
         }
+        struct timeval tv={3,0}; // a send that can't move for 3 s fails,instead of waiting on a stuck peer forever
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
         int *fd_copy=malloc(sizeof(int));
         *fd_copy=fd;
         pthread_t thread;
