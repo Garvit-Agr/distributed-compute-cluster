@@ -7,11 +7,11 @@ Team PrimeTeam: Parv Jain,Pranay Mehtta,Garvit Agrawal
 ## Build
 
 ```bash
-make scheduler   # builds ./scheduler
+make scheduler worker   # builds ./scheduler and ./worker
 make clean
 ```
 
-Plain `gcc` with `-Wall -Wextra -std=gnu11 -pthread`. No libraries beyond libc and pthreads.
+Plain `gcc` with `-Wall -Wextra -std=gnu11 -pthread`. No libraries beyond libc and pthreads. SHA-256 is our own code, so there's no OpenSSL either.
 
 ## scheduler
 
@@ -37,6 +37,7 @@ Two more threads run in the background. A tick thread runs a scheduling pass eve
 | `worker_table.c` | worker registry, heartbeat monitor, worker choice, per-worker send lock |
 | `job_rescue.c` | requeues or gives up on jobs whose worker died |
 | `log_buffer.c` | 64 KB ring buffer of output per job |
+| `cache_tracker.c` | which binaries each worker has cached |
 | `include/protocol.h`, `common.h` | packet types, payloads and shared constants |
 
 Shared state sits behind mutexes. The job table has `job_table_lock` and the worker table has its own lock. Only one pass runs at a time (`pthread_mutex_trylock` on `pass_lock`), so a job can never get two workers.
@@ -85,8 +86,99 @@ None. Discovery port 9999, heartbeat every 2 s, DEAD after 3 misses, aging every
 
 <!-- before submitting: list here any of these that are not fixed yet: "Job <B> aged" log line, killed worker going SUSPECTED before DEAD -->
 
+## worker
+
+### Run
+
+```bash
+./worker [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]
+sudo ./worker -cores 4 -ram 2048     # with the sandbox's user switch
+```
+
+`-cores` and `-ram` must be at least 1. Values above what the machine has are clamped, with a warning. `-gpu` is just a counter.
+
+Without `sudo` the worker prints a warning and runs jobs as the current user.
+
+At the `worker>` prompt, `drain` (or Ctrl+C) stops new jobs, waits for running ones, then exits.
+
+### Design
+
+| File | What it does |
+|---|---|
+| `main.c` | registration, heartbeat thread, message loop, reconnect, drain |
+| `process_exec.c` | fork/exec, the 100 ms watch loop, kills, job completion report |
+| `sandbox.c` | the 5 isolation steps before `execvp` |
+| `telemetry.c` | CPU load, and live RAM, page faults and CPU time per job |
+| `crash_diag.c` | turns a wait status into a plain-English reason |
+| `cache.c` | LRU cache of binaries on disk |
+| `checkpoint.c` | sends and restores checkpoint files |
+| `src/common/logging.c` | the shared `log_line()` with `[HH:MM:SS]` timestamps |
+| `src/common/sha256.c` | SHA-256 for binary hashes |
+
+Each job gets its own thread. That thread forks the job and then watches it every 100 ms with `waitpid(WNOHANG)`.
+
+### Running a job
+
+In the child, before `execvp`:
+
+1. `chdir` into `/tmp/osn_job_<id>`, with stdout and stderr going to `output.log` there
+2. `setgid` then `setuid` to `nobody` (only under `sudo`)
+3. `RLIMIT_CPU` set to `-time`
+4. `RLIMIT_AS` from `-ram` (see changed defaults)
+5. `RLIMIT_NPROC` set to 64
+
+The job also gets its own process group and reads stdin from `/dev/null`. A kill goes to the whole group, so child processes of the job die too.
+
+The watch loop kills a job for three reasons. It runs past `-time` on the wall clock, its resident memory goes over `-ram`, or the scheduler asks (cancel, preempt or migrate). The worker records why before it kills, so the report says "Wall-clock timeout exceeded (10s limit)" and not "signal 9".
+
+A crash gets the same treatment, for example `Terminated by signal 11 (SIGSEGV - Segmentation Fault)` or `Exited with code 127 (command not found)`.
+
+### Telemetry
+
+Each heartbeat carries the worker's CPU load and per-job numbers. CPU load is `getloadavg()` divided by cores, capped at 100. Per-job RAM, page faults and CPU time come from `/proc/<pid>/stat` and `/proc/<pid>/statm` on Linux, and `proc_pidinfo()` on macOS.
+
+### Binary cache
+
+Binaries are cached by SHA-256 in `cache/` (or `$OSN_CACHE_DIR`), up to 512 MB (or `$OSN_CACHE_SIZE_MB`). The oldest unused file is evicted first, and a binary in use by a running job is never evicted.
+
+A file is copied to a temp name and then renamed, so a half-written copy never has the real name. The worker tells the scheduler about each eviction. If it was told it had a file that is gone, it says so and gets the whole file again.
+
+### Checkpoints and migration
+
+A job finds its folder in `$OSN_CHECKPOINT_DIR` and writes its state to a file called `state` there. The worker checks that file every 500 ms and sends it to the scheduler when it changes, up to 256 KB.
+
+For a migrate, the worker sends SIGTERM, waits 2 s, then SIGKILL. It sends the last checkpoint before the completion report. On the new worker, the saved state is written back before the job starts.
+
+### Disconnection handling
+
+If the scheduler connection drops, the worker kills its running jobs, waits for their threads, runs discovery again and registers as a new worker with a new ID.
+
+Jobs also die if the worker itself dies. They get `PR_SET_PDEATHSIG` on Linux.
+
+### Changed defaults
+
+- `RLIMIT_AS` is 2 x `-ram`, not exactly `-ram`. `RLIMIT_AS` counts the whole address space, so at exactly `-ram` a job's `malloc` starts failing at about 90% of the limit. The job is never really killed and only times out. With 2x, the resident-memory check kills it right at `-ram` with "Memory limit exceeded".
+- The `RLIMIT_CPU` hard limit is 1 s above the soft one, so the kernel sends SIGXCPU before SIGKILL.
+
+<!-- RLIMIT_AS 2x: team decision still open (2026-12-02). If we go back to 1x, delete the first bullet. -->
+
+### Assumptions
+
+- All jobs share the one `nobody` user, so `RLIMIT_NPROC` of 64 is shared across jobs on a worker.
+- A job that wants checkpoints writes to `$OSN_CHECKPOINT_DIR/state`.
+
+### Known bugs
+
+None known.
+
 ### Extras (beyond the spec)
 
 - Priority 1 jobs are never preemption victims.
 - `status` shows `Attempts: N`, the retry count.
 - An idle worker and a worker with the binary cached are preferred before CPU load.
+- The resident-memory kill runs on Linux too, not only macOS.
+- Each job has its own process group and stdin from `/dev/null`.
+- Jobs die with their worker (`PR_SET_PDEATHSIG`).
+- The worker's scheduler socket is `FD_CLOEXEC`, so jobs can't inherit it.
+- Checkpoints are capped at 256 KB.
+- Our own SHA-256, no OpenSSL.
