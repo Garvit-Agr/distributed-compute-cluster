@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <pwd.h>
+#include <grp.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include "common.h"
@@ -90,6 +91,10 @@ int apply_sandbox(int job_id, int req_ram_mb, int req_time_sec)
             return -1;
         }
         if(chown(state_path,nobody_uid,nobody_gid)<0 && errno!=ENOENT){
+            return -1;
+        }
+        // drop root's extra groups too, setgid alone keeps them
+        if(setgroups(0,NULL)<0){
             return -1;
         }
         if(setgid(nobody_gid)<0){
