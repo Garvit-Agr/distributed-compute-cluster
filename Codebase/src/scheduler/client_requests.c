@@ -52,28 +52,39 @@ void handle_client_login(int fd,void *payload,uint32_t len){
     struct login_payload *login=payload;
     login->username[31]='\0';
 
+    int saved=0;
     pthread_mutex_lock(&clients_lock);
     if(client_count<MAX_CLIENTS){
         clients[client_count].fd=fd;
         strcpy(clients[client_count].username,login->username);
         clients[client_count].follow_job=0;
         client_count++;
+        saved=1;
     }
     pthread_mutex_unlock(&clients_lock);
     send_packet(fd,MSG_CLIENT_LOGIN_ACK,NULL,0);
+
+    // logged after the lock is let go
+    if(saved) log_line("SCHEDULER","Client '%s' logged in",login->username);
+    else log_line("SCHEDULER","Client '%s' logged in,but the client table is full so it gets no events",login->username);
 }
 
 // forgets the client on this socket,the last one moves into its place
 void remove_client(int fd){
+    char name[32]="";
     pthread_mutex_lock(&clients_lock);
     for(int i=0;i<client_count;i++){
         if(clients[i].fd==fd){
+            strcpy(name,clients[i].username);
             clients[i]=clients[client_count-1];
             client_count--;
             break;
         }
     }
     pthread_mutex_unlock(&clients_lock);
+    
+    // workers are never in this list,so only clients get this line
+    if(name[0]!='\0') log_line("SCHEDULER","Client '%s' disconnected",name);
 }
 
 // copies the username logged in on this socket,empty if none
