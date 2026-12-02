@@ -200,12 +200,14 @@ void handle_heartbeat(int worker_id,void *payload,uint32_t len){
         struct job_telemetry *t=&beat->jobs[i];
         job_t *job=job_table_lookup(t->job_id);
         // only trust numbers for jobs this worker is really running
-        if(job!=NULL && (int)job->assigned_worker_id==worker_id){
+        pthread_mutex_lock(&job_table_lock);
+        if(job!=NULL && job->state==JOB_RUNNING && (int)job->assigned_worker_id==worker_id){
             job->cur_ram_mb=t->cur_ram_mb;
             job->peak_ram_mb=t->peak_ram_mb;
             job->page_faults=t->page_faults;
             job->cpu_time_ms=t->cpu_time_ms;
         }
+        pthread_mutex_unlock(&job_table_lock);
     }
 }
 
@@ -280,6 +282,7 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         job->fail_reason[0]='\0';
         job->exit_code=-1;
         job->queue_enter_time=time(NULL);
+        job->effective_prio=job->base_prio;
         job->state=JOB_QUEUED;
         queue_requeue(id);
         pthread_mutex_unlock(&job_table_lock);
@@ -304,6 +307,7 @@ void handle_job_complete(int worker_id,void *payload,uint32_t len){
         job->fail_reason[0]='\0';
         job->exit_code=-1;
         job->queue_enter_time=time(NULL);
+        job->effective_prio=job->base_prio;
         job->state=JOB_QUEUED;
         queue_requeue(id);
         pthread_mutex_unlock(&job_table_lock);
@@ -421,15 +425,7 @@ void *handle_connection(void *arg){
 
     // a worker that left can't get jobs anymore
     if(worker_id!=0){
-        int lost=worker_mark_disconnected(worker_id);
-        if(lost==1){
-            char text[100];
-            sprintf(text,"[Event] WARNING: Worker %d DEAD.\n",worker_id);
-            warn_worker_jobs(worker_id,text);
-            rescue_dead_worker_jobs(worker_id);
-        }
-    }
-    if(worker_id!=0){
+        worker_mark_disconnected(worker_id);
         cache_tracker_clear_worker(worker_id);
     }
     remove_client(fd);

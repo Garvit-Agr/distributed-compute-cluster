@@ -73,9 +73,9 @@ int worker_register(int socket_fd,int cores,int ram_mb,int gpus)
     return id;
 }
 
-// the worker's connection closed,returns 1 if its jobs must be rescued
-int worker_mark_disconnected(int worker_id){
-    int rescue=0;
+// the monitor handles recovery after the heartbeat deadline
+void worker_mark_disconnected(int worker_id){
+    int suspected=0;
     int drained=0;
     pthread_mutex_lock(&table_lock);
     struct worker_node *w=find_worker(worker_id);
@@ -83,11 +83,12 @@ int worker_mark_disconnected(int worker_id){
     if(w!=NULL && w->state!=WORKER_DEAD){
         if(w->state==WORKER_DRAINING && w->running_jobs_count==0){
             drained=1;
+            w->state=WORKER_DEAD;
         }
-        else{
-            rescue=1;
+        else if(w->state!=WORKER_SUSPECTED){
+            w->state=WORKER_SUSPECTED;
+            suspected=1;
         }
-        w->state=WORKER_DEAD;
         w->socket_fd=-1;
     }
     pthread_mutex_unlock(&table_lock);
@@ -95,10 +96,12 @@ int worker_mark_disconnected(int worker_id){
     if(drained==1){
         log_line("SCHEDULER","Worker %d DRAINING -> left (drain complete,nothing to rescue)",worker_id);
     }
-    if(rescue==1){
-        log_line("SCHEDULER","Worker %d -> DEAD (connection lost)",worker_id);
+    if(suspected==1){
+        log_line("SCHEDULER","Worker %d ALIVE -> SUSPECTED (connection lost)",worker_id);
+        char text[100];
+        snprintf(text,sizeof(text),"[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).\n",worker_id);
+        warn_worker_jobs(worker_id,text);
     }
-    return rescue;
 }
 
 int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus)
@@ -107,7 +110,7 @@ int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus)
 
     pthread_mutex_lock(&table_lock);
     struct worker_node *w = find_worker(worker_id);
-    if (w && w->free_cores >= cores && w->free_ram_mb >= ram_mb && w->free_gpus >= gpus) {
+    if (w && w->state == WORKER_ALIVE && w->free_cores >= cores && w->free_ram_mb >= ram_mb && w->free_gpus >= gpus) {
         w->free_cores -= cores;
         w->free_ram_mb -= ram_mb;
         w->free_gpus -= gpus;
@@ -189,7 +192,7 @@ int worker_send(int worker_id,uint32_t type,const void *payload,uint32_t len){
         fd=cluster[slot].socket_fd;
     }
     pthread_mutex_unlock(&table_lock);
-    if(slot==-1){
+    if(fd<0){
         return -1;
     }
 
@@ -288,7 +291,9 @@ void *heartbeat_monitor(void *arg){
             if(w->missed_heartbeats>=MAX_MISSED_HEARTBEATS){
                 w->state=WORKER_DEAD;
                 // closing the socket ends its connection,so if it comes back it registers again
-                shutdown(w->socket_fd,SHUT_RDWR);
+                if(w->socket_fd>=0){
+                    shutdown(w->socket_fd,SHUT_RDWR);
+                }
                 dead[n_dead]=w->worker_id;
                 n_dead++;
             }

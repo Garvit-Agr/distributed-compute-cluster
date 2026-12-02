@@ -42,8 +42,8 @@ void worker_table_init(void);
 // returns the new worker ID starting at 1001, -1 on error
 int worker_register(int socket_fd,int cores,int ram_mb,int gpus);
 
-// marks a worker as gone,returns 1 if its jobs must be rescued
-int worker_mark_disconnected(int worker_id);
+// records a closed connection for the heartbeat monitor
+void worker_mark_disconnected(int worker_id);
 
 // 0 on success, -1 if not enough free or worker not found
 int worker_allocate_resources(int worker_id,int cores,int ram_mb,int gpus);

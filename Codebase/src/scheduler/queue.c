@@ -104,6 +104,7 @@ job_t *job_table_register(const job_t *job){
     record->quota_favored_job=0;
     job_t *copy=&record->job;
     *copy=*job;
+    copy->effective_prio=copy->base_prio;
     copy->exit_code=-1;
     copy->log_buf=NULL;
     copy->log_len=0;
@@ -134,6 +135,7 @@ int job_table_update_state(unsigned int job_id,job_state_t state){
         job->state=state;
         if(state==JOB_QUEUED){
             job->queue_enter_time=time(NULL);
+            job->effective_prio=job->base_prio;
         }
         if(state==JOB_QUEUED || state==JOB_RUNNING){
             job->exit_code=-1;

@@ -179,6 +179,18 @@ int order_queued_jobs(sched_algo_t algo,unsigned int *out,int max){
         return count;
     }
     time_t now=time(NULL);
+    for(int i=0;i<count;i++){
+        job_t *job=job_table_lookup(out[i]);
+        pthread_mutex_lock(&job_table_lock);
+        int previous=job->effective_prio;
+        int priority=effective_priority(job,now);
+        long waited=(long)(now-job->queue_enter_time);
+        job->effective_prio=priority;
+        pthread_mutex_unlock(&job_table_lock);
+        if(priority<previous){
+            log_line("SCHEDULER","Job %u aged: priority %d -> %d (waited %lds)",out[i],previous,priority,waited);
+        }
+    }
     for(int i=1;i<count;i++){
         unsigned int id=out[i];
         int prio=effective_priority(job_table_lookup(id),now);
