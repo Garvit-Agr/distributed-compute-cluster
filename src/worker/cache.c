@@ -335,7 +335,7 @@ int worker_cache_store(const char *sha256_hex,const char *name,const char *src_p
     unsigned int my_tmp=++tmp_counter;
     pthread_mutex_unlock(&cache_lock);
 
-    // 2. file name per PDF 13: name and hash, no folders from the job's path
+    // 2. file name is <sha>_<name>, no folders from the job's path
     const char *base="binary";
     if(name!=NULL && name[0]!='\0'){
         const char *slash=strrchr(name,'/');

@@ -218,7 +218,7 @@ int execute_and_monitor_job(const struct job_assign_payload *job,const char *bin
     struct timespec start_ts;
     clock_gettime(CLOCK_MONOTONIC,&start_ts);
 
-    // let Member C's streamer start reading output.log
+    // start streaming output.log
     start_log_streamer(job->job_id,scheduler_fd,log_path);
 
     // watch the job's checkpoint/state every 500 ms

@@ -85,7 +85,7 @@ int parse_submit_command(const char *cmd_line, struct job_submit_payload *out) {
     }
     free(copy);
     if (!ok || got!=15) return -1;
-    if (out->every_sec>0 && (out->n_deps>0 || out->n_dep_groups>0)) return -2; // the spec doesn't allow these two together
+    if (out->every_sec>0 && (out->n_deps>0 || out->n_dep_groups>0)) return -2; // these two can't be combined
     return 0;
 }
 
@@ -155,7 +155,7 @@ void handle_user_command(const char *cmd_line, int server_fd) {
     if (r<0) printf("[Client] could not reach the scheduler\n");
 }
 
-// prints a status reply like the spec's 5D example, live numbers while running, final ones once it's done
+// prints a status reply, live numbers while running, final ones once it's done
 void print_status_reply(const struct status_resp_payload *r) {
     if (!r->found) {
         printf("[Client] Job %d not found.\n", r->job_id);

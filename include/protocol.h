@@ -39,7 +39,7 @@ typedef enum {
     MSG_LOGS_REQ,
     MSG_LOGS_RESP,
 
-    // later milestones
+    // control, migration, cache, cron
     MSG_HEARTBEAT,
     MSG_CANCEL,
     MSG_DRAIN,
@@ -53,13 +53,13 @@ typedef enum {
     // scheduler -> client: answer to cancel
     MSG_CANCEL_RESP,
 
-    // milestone 3
+    // cron replies, preemption, cache eviction
     MSG_CRON_LIST_RESP, // scheduler -> client: answer to MSG_CRON_LIST
     MSG_CRON_CANCEL_RESP, // scheduler -> client: answer to MSG_CRON_CANCEL
     MSG_PREEMPT_KILL, // scheduler -> worker: cancel_payload,kill it to make room
     MSG_CACHE_EVICT_NOTIFY, // worker -> scheduler: cache_evict_payload
 
-    // milestone 4
+    // migration
     MSG_MIGRATE_RESP, // scheduler -> client: answer to MSG_MIGRATE
     MSG_CHECKPOINT_RESTORE // scheduler -> worker: checkpoint_payload,sent before MSG_JOB_ASSIGN
 } msg_type_t;

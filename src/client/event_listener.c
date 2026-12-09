@@ -49,7 +49,7 @@ void pending_clear(struct pending_ids *q) {
     pthread_mutex_unlock(&pending_lock);
 }
 
-// prints one packet the way the spec shows it, login acks print nothing
+// prints one packet in the user-facing format, login acks print nothing
 static void show_packet(struct msg_header *hdr, void *payload) {
     if (hdr->type==MSG_JOB_SUBMIT_ACK && hdr->payload_len>=sizeof(struct submit_ack_payload)) {
         struct submit_ack_payload *p=payload;

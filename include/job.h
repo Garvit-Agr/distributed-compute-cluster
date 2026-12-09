@@ -13,9 +13,9 @@ typedef enum {
     ALGO_PRIORITY
 } sched_algo_t;
 
-// every state from all 4 milestones, M1 only uses queued to failed
+// every job state
 typedef enum job_state_t {
-    JOB_WAITING, // deps not done yet (M3)
+    JOB_WAITING, // deps not done yet
     JOB_QUEUED,
     JOB_RUNNING,
     JOB_COMPLETED,
@@ -50,16 +50,16 @@ typedef struct job_t {
     size_t log_len; // bytes used in log_buf
     size_t log_head; // ring buffer start inside log_buf
     int cancel_requested; // cancel sent to the worker, waiting for its MSG_JOB_COMPLETE
-    char cancelled_by[32]; // username, for "(requested by mdot)"
+    char cancelled_by[32]; // username, for "(requested by <user>)"
 
-    // live numbers from heartbeats (M2), peak stays after it ends
+    // live numbers from heartbeats, peak stays after it ends
     uint64_t cur_ram_mb;
     uint64_t peak_ram_mb;
     uint64_t page_faults;
     uint64_t cpu_time_ms;
     char fail_reason[128]; // crash diagnosis text sent with the failed event
 
-    // M3
+    // dependencies, preemption, cron, cache
     uint32_t deps[MAX_DEPS]; // job ids this one waits on
     int ndeps;
     uint32_t group_id; // 0 if no -group
@@ -71,7 +71,7 @@ typedef struct job_t {
     int cron_template_id; // which template, 0 if none
     char sha256_hex[SHA_HEX_LEN]; // hash of the binary, filled on register, "" for PATH commands
 
-    // M4, checkpoints live in checkpoint_store.c, not here
+    // migration, checkpoints live in checkpoint_store.c, not here
     uint32_t migrated_from; // worker to skip on the next pick, 0 if none
     int migrate_requested; // 1 between MSG_MIGRATE and the worker's MSG_JOB_COMPLETE
 } job_t;

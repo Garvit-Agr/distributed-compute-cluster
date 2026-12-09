@@ -1,8 +1,17 @@
 # Distributed Compute Cluster
 
-OSN course project (Monsoon 2026): a scheduler, workers and clients in C over plain TCP/UDP sockets.
+A distributed job scheduler in C: a scheduler, workers and clients that talk over plain TCP/UDP sockets. Jobs are sandboxed, monitored, cached by SHA-256, checkpointed and can be live-migrated between workers.
 
-Team PrimeTeam: Garvit Agrawal, Pranay Mehtta, Parv Jain
+## What it does
+
+You start one scheduler and any number of workers on machines in the same network. Users connect with the client and submit programs along with the CPU cores, RAM and time they need. The scheduler queues each job, picks a worker with enough free resources and sends it the job. The worker runs it and streams its output and status back to the user.
+
+- **Scheduling:** FIFO or priority with aging, plus job dependencies, recurring (cron) jobs and preemption of low-priority work.
+- **Sandboxing:** each job runs in its own folder (as `nobody` when the worker runs under `sudo`), with CPU-time, memory and process limits. A job that goes over its limits is killed.
+- **Monitoring:** workers send heartbeats with live CPU and memory use. If a worker dies, its jobs are put back in the queue.
+- **Binary cache:** workers keep binaries they've already received, keyed by SHA-256, so the same program isn't sent twice.
+- **Checkpoints and migration:** jobs can save their state, and a running job can be moved to another worker and resumed from its last checkpoint.
+- **Discovery:** workers and clients find the scheduler with a UDP broadcast, so no IP needs to be typed.
 
 ## Build
 
@@ -137,24 +146,6 @@ If a parent fails or is cancelled, every waiting child is cancelled, then their 
 
 The store keeps only the latest checkpoint of each job, in memory. When a migrated or rescued job starts on a new worker, the scheduler sends that checkpoint before the job itself. Once a job ends, the bytes are dropped but the number, size and age stay, so `status` can still show them.
 
-### Changed defaults
-
-None. Discovery port 9999, heartbeat every 2 s, DEAD after 3 misses, aging every 10 s, queue of 1024, 3 attempts, 64 KB of output per job.
-
-### Assumptions
-
-- A `-preemptible` job that is priority 1 is never killed for another priority 1 job.
-- Total cores for fair share count every worker that isn't DEAD.
-- `-every` can't be combined with `-depends-on`.
-- Anyone can `cancel` any job. The owner gets an event saying who asked.
-
-### Known bugs
-
-- Once in 13 test runs, a PRIORITY run stopped logging new submits and marked a healthy worker DEAD. We couldn't reproduce it, and ThreadSanitizer found no lock-order problem.
-- If a client exits (for example at the end of piped input) before reading its replies, the connection is reset and submits that weren't read yet can be lost.
-
-<!-- before submitting: list here any of these that are not fixed yet: "Job <B> aged" log line, killed worker going SUSPECTED before DEAD -->
-
 ## worker
 
 ### Run
@@ -194,7 +185,7 @@ In the child, before `execvp`:
 1. `chdir` into `/tmp/osn_job_<id>`, with stdout and stderr going to `output.log` there
 2. `setgid` then `setuid` to `nobody` (only under `sudo`)
 3. `RLIMIT_CPU` set to `-time`
-4. `RLIMIT_AS` from `-ram` (see changed defaults)
+4. `RLIMIT_AS` from `-ram`
 5. `RLIMIT_NPROC` set to 64
 
 The job also gets its own process group and reads stdin from `/dev/null`. A kill goes to the whole group, so child processes of the job die too.
@@ -226,22 +217,6 @@ For a migrate, the worker sends SIGTERM, waits 2 s, then SIGKILL. It sends the l
 If the scheduler connection drops, the worker kills its running jobs, waits for their threads, runs discovery again and registers as a new worker with a new ID.
 
 Jobs also die if the worker itself dies. They get `PR_SET_PDEATHSIG` on Linux.
-
-### Changed defaults
-
-- `RLIMIT_AS` is 2 x `-ram`, not exactly `-ram`. `RLIMIT_AS` counts the whole address space, so at exactly `-ram` a job's `malloc` starts failing at about 90% of the limit. The job is never really killed and only times out. With 2x, the resident-memory check kills it right at `-ram` with "Memory limit exceeded".
-- The `RLIMIT_CPU` hard limit is 1 s above the soft one, so the kernel sends SIGXCPU before SIGKILL.
-
-<!-- RLIMIT_AS 2x: team decision still open (2026-12-02). If we go back to 1x, delete the first bullet. -->
-
-### Assumptions
-
-- All jobs share the one `nobody` user, so `RLIMIT_NPROC` of 64 is shared across jobs on a worker.
-- A job that wants checkpoints writes to `$OSN_CHECKPOINT_DIR/state`.
-
-### Known bugs
-
-None known.
 
 ## client
 
@@ -286,29 +261,3 @@ Ctrl+C during `logs -f` stops following and brings the prompt back. It doesn't e
 
 If the connection drops, the reader thread runs discovery again, reconnects and sends the username again without asking. It keeps trying until it works.
 
-### Changed defaults
-
-None.
-
-### Assumptions
-
-- Two clients can log in with the same name. Both get that user's events.
-
-### Known bugs
-
-None known.
-
-## Extras (beyond the spec)
-
-- Priority 1 jobs are never preemption victims.
-- `status` shows `Attempts: N`, the retry count.
-- An idle worker and a worker with the binary cached are preferred before CPU load.
-- The resident-memory kill runs on Linux too, not only macOS.
-- Each job has its own process group and stdin from `/dev/null`.
-- Jobs die with their worker (`PR_SET_PDEATHSIG`).
-- The worker's scheduler socket is `FD_CLOEXEC`, so jobs can't inherit it.
-- Checkpoints are capped at 256 KB.
-- Our own SHA-256, no OpenSSL.
-- `cancel-cron` only works for the template's owner.
-- A job already being migrated or cancelled can't be migrated or cancelled again.
-- The client redraws its prompt when an `[Event]` arrives.

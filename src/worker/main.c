@@ -605,7 +605,7 @@ int main(int argc, char *argv[])
             log_line(worker_tag,"Error: could not start the heartbeat thread");
             log_line(worker_tag,"Waiting for jobs...");
         }else{
-            // same wording as the spec's example
+            // ready for jobs
             log_line(worker_tag,"Heartbeat active. Waiting for jobs...");
         }
 
